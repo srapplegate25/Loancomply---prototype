@@ -1,0 +1,2166 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LoanComply — Loan Servicing & Compliance</title>
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif; }
+    ::-webkit-scrollbar { width: 6px; }
+    ::-webkit-scrollbar-thumb { background: #CBD5E1; border-radius: 3px; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="text/babel">
+const { useState, useMemo, useCallback } = React;
+
+/* ═══════════════════════════════════════════════════════════
+   CONSTANTS & UTILITIES
+   ═══════════════════════════════════════════════════════════ */
+
+const COLORS = {
+  bg: "#F8F9FC", sidebar: "#1B2A4A", sidebarHover: "#263B66", sidebarActive: "#344F80",
+  white: "#FFFFFF", text: "#1A2332", textMuted: "#64748B", textLight: "#94A3B8",
+  border: "#E2E8F0", borderLight: "#F1F5F9",
+  green: "#059669", greenBg: "#ECFDF5", greenBorder: "#A7F3D0",
+  amber: "#D97706", amberBg: "#FFFBEB", amberBorder: "#FDE68A",
+  red: "#DC2626", redBg: "#FEF2F2", redBorder: "#FECACA",
+  blue: "#2563EB", blueBg: "#EFF6FF", blueBorder: "#BFDBFE",
+  yellow: "#CA8A04", yellowBg: "#FEFCE8", yellowBorder: "#FEF08A",
+  navy: "#1E3A5F", navyLight: "#2D5286",
+  accent: "#6366F1", accentBg: "#EEF2FF",
+};
+
+const fmt = (n) => {
+  if (n == null || isNaN(n)) return "$0.00";
+  return "$" + Number(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+};
+const fmt0 = (n) => {
+  if (n == null || isNaN(n)) return "$0";
+  return "$" + Math.round(Number(n)).toLocaleString("en-US");
+};
+const fmtK = (n) => {
+  if (n == null || isNaN(n)) return "$0";
+  if (Math.abs(n) >= 1000000) return "$" + (n / 1000000).toFixed(1) + "M";
+  if (Math.abs(n) >= 1000) return "$" + (n / 1000).toFixed(0) + "K";
+  return "$" + Math.round(n).toLocaleString();
+};
+const fmtPct = (n) => (n == null ? "0.00%" : Number(n).toFixed(2) + "%");
+const fmtDate = (d) => {
+  if (!d) return "—";
+  const dt = new Date(d + "T12:00:00");
+  return dt.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
+};
+const daysBetween = (a, b) => Math.round((new Date(b) - new Date(a)) / 86400000);
+const addMonths = (dateStr, months) => {
+  const d = new Date(dateStr + "T12:00:00");
+  d.setMonth(d.getMonth() + months);
+  return d.toISOString().split("T")[0];
+};
+const today = "2026-03-11";
+
+/* ═══════════════════════════════════════════════════════════
+   AFR RATE ENGINE
+   ═══════════════════════════════════════════════════════════ */
+const AFR_RATES = {
+  "2026-03": { short: 4.01, mid: 4.15, long: 4.60 },
+  "2026-01": { short: 3.89, mid: 4.10, long: 4.54 },
+  "2025-07": { short: 4.39, mid: 4.20, long: 4.62 },
+  "2025-01": { short: 4.50, mid: 4.12, long: 4.55 },
+  "2024-07": { short: 5.09, mid: 4.52, long: 4.88 },
+  "2024-01": { short: 5.02, mid: 4.27, long: 4.59 },
+  "2023-07": { short: 5.07, mid: 4.20, long: 4.31 },
+  "2023-01": { short: 4.52, mid: 3.98, long: 4.17 },
+};
+const AFR_MONTHS = [
+  { period: "Mar 2026", key: "2026-03" }, { period: "Jan 2026", key: "2026-01" },
+  { period: "Jul 2025", key: "2025-07" }, { period: "Jan 2025", key: "2025-01" },
+  { period: "Jul 2024", key: "2024-07" }, { period: "Jan 2024", key: "2024-01" },
+  { period: "Jul 2023", key: "2023-07" }, { period: "Jan 2023", key: "2023-01" },
+];
+const getCurrentAFR = () => AFR_RATES["2026-03"];
+const getAFRForDate = (dateStr) => {
+  if (!dateStr) return getCurrentAFR();
+  const keys = Object.keys(AFR_RATES).sort().reverse();
+  const target = dateStr.substring(0, 7);
+  for (const k of keys) { if (k <= target) return AFR_RATES[k]; }
+  return getCurrentAFR();
+};
+const getApplicableAFR = (termMonths, afr) => {
+  if (termMonths <= 36) return { rate: afr.short, label: "Short-term (≤3yr)" };
+  if (termMonths <= 108) return { rate: afr.mid, label: "Mid-term (3–9yr)" };
+  return { rate: afr.long, label: "Long-term (>9yr)" };
+};
+
+/* ═══════════════════════════════════════════════════════════
+   AMORTIZATION ENGINE
+   ═══════════════════════════════════════════════════════════ */
+const calcPayment = (principal, annualRate, termMonths, interestOnly = false) => {
+  if (interestOnly) return principal * (annualRate / 100 / 12);
+  const r = annualRate / 100 / 12;
+  if (r === 0) return principal / termMonths;
+  return principal * (r * Math.pow(1 + r, termMonths)) / (Math.pow(1 + r, termMonths) - 1);
+};
+
+const buildAmortSchedule = (principal, annualRate, termMonths, startDate, interestOnly = false, payments = []) => {
+  const schedule = [];
+  let balance = principal;
+  const r = annualRate / 100 / 12;
+  const paymentsByPeriod = {};
+  payments.forEach(p => { paymentsByPeriod[p.period] = p; });
+
+  for (let i = 1; i <= termMonths; i++) {
+    const dueDate = addMonths(startDate, i);
+    const interest = balance * r;
+    const scheduledPmt = interestOnly && i < termMonths
+      ? interest
+      : interestOnly && i === termMonths
+        ? balance + interest
+        : calcPayment(balance, annualRate, termMonths - i + 1, false);
+    const scheduledPrincipal = scheduledPmt - interest;
+    const scheduledBalance = Math.max(0, balance - scheduledPrincipal);
+    
+    const actual = paymentsByPeriod[i];
+    const actualPmt = actual ? actual.amount : null;
+    const actualInterest = actual ? Math.min(interest, actual.amount) : null;
+    const actualPrincipal = actual ? Math.max(0, actual.amount - interest) : null;
+    const actualBalance = actual ? Math.max(0, balance - (actualPrincipal || 0)) : null;
+
+    let status = "scheduled";
+    if (actual && actual.amount === 0) status = "missed";
+    else if (actual && actual.amount < scheduledPmt * 0.95) status = "partial";
+    else if (actual) status = "paid";
+    else if (dueDate <= today) status = "due";
+
+    schedule.push({
+      period: i, dueDate, interest, status,
+      scheduledPayment: scheduledPmt, scheduledPrincipal, scheduledBalance,
+      actualPayment: actualPmt, actualInterest, actualPrincipal,
+      actualBalance: actualBalance,
+    });
+
+    balance = actual ? (actualBalance != null ? actualBalance : scheduledBalance) : scheduledBalance;
+    if (balance <= 0.01) { balance = 0; break; }
+  }
+  return schedule;
+};
+
+/* ═══════════════════════════════════════════════════════════
+   COMPLIANCE ENGINE (Tier 2)
+   ═══════════════════════════════════════════════════════════ */
+const FIN_HAY_FACTORS = [
+  "Executed promissory note", "Fixed maturity date", "Stated interest rate at or above AFR",
+  "Fixed repayment schedule", "Actual payments made per schedule", "Collateral or security interest",
+  "Borrower ability to repay", "Arm's length terms", "Board resolution authorizing loan",
+  "Loan recorded on corporate books", "Borrower treated as debtor", "Lender enforced terms",
+  "Reasonable debt-to-equity ratio", "No loan rollover pattern", "Ceiling on loan amount",
+  "Borrower had access to outside financing",
+];
+
+const checkCompliance = (loan, allLoans, statsMap = {}) => {
+  const flags = [];
+  if (!loan.isOfficerLoan) return flags;
+  const getLiveBalance = (l) => statsMap[l.id]?.liveBalance ?? l.currentBalance;
+
+  const afr = loan.termType === "demand" ? getCurrentAFR() : getAFRForDate(loan.originationDate);
+  const applicable = loan.termType === "demand"
+    ? { rate: afr.short, label: "Short-term" }
+    : getApplicableAFR(loan.termMonths, afr);
+
+  if (loan.interestRate < applicable.rate) {
+    const diff = applicable.rate - loan.interestRate;
+    const imputed = getLiveBalance(loan) * (diff / 100);
+    flags.push({
+      severity: loan.interestRate === 0 ? "critical" : "warning",
+      title: loan.interestRate === 0 ? "Zero Interest Rate" : "Below-AFR Interest Rate",
+      code: "IRC §7872",
+      detail: `Loan rate ${fmtPct(loan.interestRate)} is below the applicable ${applicable.label} AFR of ${fmtPct(applicable.rate)}. Annual imputed interest: ${fmt(imputed)}.`,
+      imputed,
+      classification: loan.direction === "corp-to-shareholder"
+        ? "Constructive dividend to shareholder (Corp→Shareholder)"
+        : "Deemed capital contribution (Shareholder→Corp)",
+    });
+  }
+
+  if (!loan.documentation?.promissoryNote) {
+    flags.push({
+      severity: "critical", title: "Missing Promissory Note",
+      code: "Fin Hay Factor #1",
+      detail: "No executed promissory note on file. This is the single most important factor in the Fin Hay bona fide debt analysis. Without it, the IRS is very likely to recharacterize this loan as a distribution or contribution.",
+    });
+  }
+  if (!loan.documentation?.boardResolution) {
+    flags.push({
+      severity: "warning", title: "Missing Board Resolution",
+      code: "Fin Hay Factor #9",
+      detail: "No board resolution authorizing this loan. Corporate formalities are a key indicator of arm's length dealing under Fin Hay Co. v. Commissioner.",
+    });
+  }
+
+  const borrowerLoans = allLoans.filter(l => l.isOfficerLoan && l.borrowerName === loan.borrowerName && (statsMap[l.id]?.liveStatus || l.status) !== "paid-off");
+  const aggBalance = borrowerLoans.reduce((s, l) => s + getLiveBalance(l), 0);
+  
+  if (loan.interestRate < applicable.rate && aggBalance > 10000) {
+    flags.push({
+      severity: "warning", title: "Exceeds $10K De Minimis Threshold",
+      code: "IRC §7872(d)(1)(E)",
+      detail: `Aggregate balance to ${loan.borrowerName}: ${fmt(aggBalance)}. Exceeds $10K de minimis — full imputed interest applies. Increase rate to at least ${fmtPct(applicable.rate)} to eliminate exposure.`,
+    });
+  }
+
+  if (loan.termType === "demand") {
+    flags.push({
+      severity: "info", title: "Demand Loan — Semiannual AFR Re-test Required",
+      code: "IRC §7872(a)(2)",
+      detail: "Demand loans must be re-tested against the short-term AFR each January 1 and July 1. Imputed interest is recalculated at each reset date.",
+    });
+  }
+
+  const finHayScore = Object.values(loan.documentation || {}).filter(Boolean).length;
+  if (finHayScore < 8) {
+    flags.push({
+      severity: finHayScore < 5 ? "critical" : "warning",
+      title: `Fin Hay Score: ${finHayScore}/16 Factors Met`,
+      code: "Fin Hay Co. v. Commissioner",
+      detail: `Only ${finHayScore} of 16 bona fide debt factors are satisfied. Courts have recharacterized loans as equity/distributions with scores this low. Target: 12+ factors.`,
+    });
+  }
+
+  return flags;
+};
+
+/* ═══════════════════════════════════════════════════════════
+   SEED DATA
+   ═══════════════════════════════════════════════════════════ */
+const INITIAL_LOANS = [
+  {
+    id: "L001", lenderName: "Apex Capital LLC", borrowerName: "Maria Santos", propertyAddress: "742 Elm St, Austin, TX",
+    loanType: "Purchase", originalPrincipal: 425000, currentBalance: 378250,
+    interestRate: 8.5, termMonths: 36, originationDate: "2025-07-01",
+    maturityDate: "2028-07-01", paymentFrequency: "Monthly", interestOnly: false,
+    status: "current", gracePeriodDays: 15, lateFeePercent: 5,
+    isOfficerLoan: false, termType: "term",
+  },
+  {
+    id: "L002", lenderName: "Apex Capital LLC", borrowerName: "David Park", propertyAddress: "1200 Harbor Dr, San Diego, CA",
+    loanType: "Bridge", originalPrincipal: 180000, currentBalance: 180000,
+    interestRate: 10, termMonths: 7, originationDate: "2025-09-01",
+    maturityDate: "2026-04-01", paymentFrequency: "Monthly", interestOnly: true,
+    status: "past-due", gracePeriodDays: 10, lateFeePercent: 6,
+    isOfficerLoan: false, termType: "term",
+  },
+  {
+    id: "L003", lenderName: "Apex Capital LLC", borrowerName: "Riverstone Holdings LLC", propertyAddress: "88 Industrial Pkwy, Phoenix, AZ",
+    loanType: "Refinance", originalPrincipal: 650000, currentBalance: 0,
+    interestRate: 7.75, termMonths: 60, originationDate: "2023-01-01",
+    maturityDate: "2028-01-01", paymentFrequency: "Monthly", interestOnly: false,
+    status: "paid-off", gracePeriodDays: 15, lateFeePercent: 5,
+    isOfficerLoan: false, termType: "term",
+  },
+  {
+    id: "L004", lenderName: "Applegate Family Trust", borrowerName: "Jennifer Walsh", propertyAddress: "4501 Canyon Rd, Sedona, AZ",
+    loanType: "Construction", originalPrincipal: 95000, currentBalance: 95000,
+    interestRate: 9.25, termMonths: 18, originationDate: "2026-03-01",
+    maturityDate: "2027-09-01", paymentFrequency: "Monthly", interestOnly: true,
+    status: "current", gracePeriodDays: 15, lateFeePercent: 5,
+    isOfficerLoan: false, termType: "term",
+  },
+  {
+    id: "L009", lenderName: "Applegate Family Trust", borrowerName: "Maria Santos", propertyAddress: "1580 Oak Ridge Ln, Austin, TX",
+    loanType: "Refinance", originalPrincipal: 275000, currentBalance: 275000,
+    interestRate: 9.0, termMonths: 24, originationDate: "2025-12-15",
+    maturityDate: "2027-12-15", paymentFrequency: "Monthly", interestOnly: false,
+    status: "current", gracePeriodDays: 15, lateFeePercent: 5,
+    isOfficerLoan: false, termType: "term",
+  },
+  {
+    id: "L010", lenderName: "Apex Capital LLC", borrowerName: "David Park", propertyAddress: "3340 Voltaire St, San Diego, CA",
+    loanType: "Purchase", originalPrincipal: 310000, currentBalance: 310000,
+    interestRate: 8.75, termMonths: 36, originationDate: "2025-11-01",
+    maturityDate: "2028-11-01", paymentFrequency: "Monthly", interestOnly: false,
+    status: "current", gracePeriodDays: 15, lateFeePercent: 5,
+    isOfficerLoan: false, termType: "term",
+  },
+  {
+    id: "L005", borrowerName: "Dr. James Thompson", entityName: "Thompson Medical Group (S-Corp)",
+    loanType: "Officer Loan", originalPrincipal: 85000, currentBalance: 62800,
+    interestRate: 2.5, termMonths: 60, originationDate: "2024-07-01",
+    maturityDate: "2029-07-01", paymentFrequency: "Monthly", interestOnly: false,
+    status: "current", direction: "corp-to-shareholder", entityType: "S-Corp",
+    isOfficerLoan: true, termType: "term",
+    documentation: {
+      promissoryNote: true, fixedMaturity: true, statedRate: true, fixedSchedule: true,
+      actualPayments: false, collateral: false, abilityToRepay: true, armsLength: false,
+      boardResolution: false, recordedOnBooks: true, treatedAsDebtor: true, enforcedTerms: false,
+      reasonableDTE: true, noRollover: true, ceilingOnAmount: true, outsideFinancing: false,
+    },
+  },
+  {
+    id: "L006", borrowerName: "Linda Chen", entityName: "Westfield Properties LLC (C-Corp)",
+    loanType: "Officer Loan", originalPrincipal: 150000, currentBalance: 150000,
+    interestRate: 0, termMonths: 0, originationDate: "2024-01-15",
+    paymentFrequency: "Monthly", interestOnly: false,
+    status: "current", direction: "corp-to-shareholder", entityType: "C-Corp",
+    isOfficerLoan: true, termType: "demand",
+    documentation: {
+      promissoryNote: false, fixedMaturity: false, statedRate: false, fixedSchedule: false,
+      actualPayments: false, collateral: false, abilityToRepay: true, armsLength: false,
+      boardResolution: false, recordedOnBooks: true, treatedAsDebtor: false, enforcedTerms: false,
+      reasonableDTE: false, noRollover: false, ceilingOnAmount: false, outsideFinancing: false,
+    },
+  },
+  {
+    id: "L007", borrowerName: "Linda Chen", entityName: "Westfield Properties LLC (C-Corp)",
+    loanType: "Officer Loan", originalPrincipal: 45000, currentBalance: 38200,
+    interestRate: 4.5, termMonths: 60, originationDate: "2025-01-01",
+    maturityDate: "2030-01-01", paymentFrequency: "Monthly", interestOnly: false,
+    status: "current", direction: "corp-to-shareholder", entityType: "C-Corp",
+    isOfficerLoan: true, termType: "term",
+    documentation: {
+      promissoryNote: true, fixedMaturity: true, statedRate: true, fixedSchedule: true,
+      actualPayments: true, collateral: true, abilityToRepay: true, armsLength: true,
+      boardResolution: true, recordedOnBooks: true, treatedAsDebtor: true, enforcedTerms: true,
+      reasonableDTE: true, noRollover: true, ceilingOnAmount: true, outsideFinancing: true,
+    },
+  },
+  {
+    id: "L008", borrowerName: "Miguel Garcia", entityName: "Garcia Family Holdings (S-Corp)",
+    loanType: "Officer Loan", originalPrincipal: 200000, currentBalance: 200000,
+    interestRate: 3.0, termMonths: 0, originationDate: "2024-01-01",
+    paymentFrequency: "Monthly", interestOnly: false,
+    status: "current", direction: "shareholder-to-corp", entityType: "S-Corp",
+    isOfficerLoan: true, termType: "demand",
+    documentation: {
+      promissoryNote: true, fixedMaturity: false, statedRate: true, fixedSchedule: true,
+      actualPayments: true, collateral: true, abilityToRepay: true, armsLength: true,
+      boardResolution: true, recordedOnBooks: true, treatedAsDebtor: true, enforcedTerms: true,
+      reasonableDTE: true, noRollover: true, ceilingOnAmount: true, outsideFinancing: true,
+    },
+  },
+];
+
+const INITIAL_PAYMENTS = {
+  "L001": Array.from({ length: 8 }, (_, i) => ({
+    period: i + 1,
+    amount: calcPayment(425000, 8.5, 36),
+    date: addMonths("2025-07-01", i + 1),
+  })),
+  "L002": Array.from({ length: 4 }, (_, i) => ({
+    period: i + 1,
+    amount: i < 4 ? 180000 * (10 / 100 / 12) : 0,
+    date: addMonths("2025-09-01", i + 1),
+  })).slice(0, 4).map((p, i) => i >= 4 ? { ...p, amount: 0 } : p),
+  "L005": Array.from({ length: 20 }, (_, i) => {
+    if (i === 7 || i === 13) return { period: i + 1, amount: 0, date: addMonths("2024-07-01", i + 1) };
+    return { period: i + 1, amount: calcPayment(85000, 2.5, 60), date: addMonths("2024-07-01", i + 1) };
+  }),
+  "L007": Array.from({ length: 14 }, (_, i) => ({
+    period: i + 1,
+    amount: calcPayment(45000, 4.5, 60),
+    date: addMonths("2025-01-01", i + 1),
+  })),
+  "L009": Array.from({ length: 2 }, (_, i) => ({
+    period: i + 1,
+    amount: calcPayment(275000, 9.0, 24),
+    date: addMonths("2025-12-15", i + 1),
+  })),
+  "L010": Array.from({ length: 4 }, (_, i) => ({
+    period: i + 1,
+    amount: calcPayment(310000, 8.75, 36),
+    date: addMonths("2025-11-01", i + 1),
+  })),
+};
+
+/* ═══════════════════════════════════════════════════════════
+   REUSABLE COMPONENTS (defined OUTSIDE App)
+   ═══════════════════════════════════════════════════════════ */
+
+const StatCard = ({ label, value, sub, color, icon }) => (
+  <div style={{
+    background: COLORS.white, borderRadius: 12, padding: "20px 24px",
+    border: `1px solid ${COLORS.border}`, flex: 1, minWidth: 180,
+  }}>
+    <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
+      {icon && <span style={{ fontSize: 18 }}>{icon}</span>}
+      <span style={{ fontSize: 13, color: COLORS.textMuted, fontWeight: 500, letterSpacing: 0.3 }}>{label}</span>
+    </div>
+    <div style={{ fontSize: 26, fontWeight: 700, color: color || COLORS.text, lineHeight: 1.2 }}>{value}</div>
+    {sub && <div style={{ fontSize: 12, color: COLORS.textMuted, marginTop: 4 }}>{sub}</div>}
+  </div>
+);
+
+const Badge = ({ status, size = "sm" }) => {
+  const config = {
+    current: { bg: COLORS.greenBg, color: COLORS.green, border: COLORS.greenBorder, label: "Current" },
+    "past-due": { bg: COLORS.redBg, color: COLORS.red, border: COLORS.redBorder, label: "Past Due" },
+    "paid-off": { bg: COLORS.borderLight, color: COLORS.textMuted, border: COLORS.border, label: "Paid Off" },
+    compliant: { bg: COLORS.greenBg, color: COLORS.green, border: COLORS.greenBorder, label: "Compliant" },
+    warning: { bg: COLORS.amberBg, color: COLORS.amber, border: COLORS.amberBorder, label: "Warning" },
+    critical: { bg: COLORS.redBg, color: COLORS.red, border: COLORS.redBorder, label: "Critical" },
+    info: { bg: COLORS.blueBg, color: COLORS.blue, border: COLORS.blueBorder, label: "Info" },
+    caution: { bg: COLORS.yellowBg, color: COLORS.yellow, border: COLORS.yellowBorder, label: "Attention" },
+    paid: { bg: COLORS.greenBg, color: COLORS.green, border: COLORS.greenBorder, label: "Paid" },
+    partial: { bg: COLORS.amberBg, color: COLORS.amber, border: COLORS.amberBorder, label: "Partial" },
+    missed: { bg: COLORS.redBg, color: COLORS.red, border: COLORS.redBorder, label: "Missed" },
+    due: { bg: COLORS.amberBg, color: COLORS.amber, border: COLORS.amberBorder, label: "Due" },
+    scheduled: { bg: COLORS.borderLight, color: COLORS.textMuted, border: COLORS.border, label: "Scheduled" },
+  };
+  const c = config[status] || config.current;
+  const p = size === "sm" ? "3px 10px" : "5px 14px";
+  const f = size === "sm" ? 11 : 12;
+  return (
+    <span style={{
+      display: "inline-block", padding: p, borderRadius: 20, fontSize: f, fontWeight: 600,
+      background: c.bg, color: c.color, border: `1px solid ${c.border}`, whiteSpace: "nowrap",
+    }}>{c.label}</span>
+  );
+};
+
+const Btn = ({ children, onClick, variant = "primary", size = "md", style: s = {}, disabled }) => {
+  const base = {
+    border: "none", borderRadius: 8, cursor: disabled ? "default" : "pointer", fontWeight: 600,
+    transition: "all 0.15s", opacity: disabled ? 0.5 : 1,
+    padding: size === "sm" ? "6px 14px" : size === "lg" ? "12px 28px" : "8px 20px",
+    fontSize: size === "sm" ? 12 : size === "lg" ? 15 : 13,
+  };
+  const variants = {
+    primary: { background: COLORS.navy, color: "#fff" },
+    secondary: { background: COLORS.borderLight, color: COLORS.text, border: `1px solid ${COLORS.border}` },
+    danger: { background: COLORS.redBg, color: COLORS.red, border: `1px solid ${COLORS.redBorder}` },
+    ghost: { background: "transparent", color: COLORS.blue },
+  };
+  return <button style={{ ...base, ...variants[variant], ...s }} onClick={disabled ? undefined : onClick}>{children}</button>;
+};
+
+const SectionHeader = ({ title, action, actionLabel, icon }) => (
+  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
+    <h2 style={{ fontSize: 18, fontWeight: 700, color: COLORS.text, margin: 0, display: "flex", alignItems: "center", gap: 8 }}>
+      {icon && <span>{icon}</span>}{title}
+    </h2>
+    {action && <Btn onClick={action} size="sm">{actionLabel}</Btn>}
+  </div>
+);
+
+const EmptyState = ({ icon, title, sub }) => (
+  <div style={{ textAlign: "center", padding: 60, color: COLORS.textMuted }}>
+    <div style={{ fontSize: 40, marginBottom: 12 }}>{icon}</div>
+    <div style={{ fontSize: 16, fontWeight: 600, marginBottom: 4 }}>{title}</div>
+    <div style={{ fontSize: 13 }}>{sub}</div>
+  </div>
+);
+
+/* ═══════════════════════════════════════════════════════════
+   MAIN APP
+   ═══════════════════════════════════════════════════════════ */
+function App() {
+  const [view, setView] = useState("dashboard");
+  const [selectedLoanId, setSelectedLoanId] = useState(null);
+  const [loans, setLoans] = useState(INITIAL_LOANS);
+  const [payments, setPayments] = useState(INITIAL_PAYMENTS);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [paymentModal, setPaymentModal] = useState(null);
+  const [newLoanForm, setNewLoanForm] = useState(null);
+  const [borrowerDropdown, setBorrowerDropdown] = useState(false);
+  const [lenderDropdown, setLenderDropdown] = useState(false);
+  const [showFullSchedule, setShowFullSchedule] = useState(false);
+  const [showFullHistory, setShowFullHistory] = useState(false);
+  const [showFullAttention, setShowFullAttention] = useState(false);
+  const [showFullActivity, setShowFullActivity] = useState(false);
+  const [matrixSelection, setMatrixSelection] = useState(null);
+  const [settingsForm, setSettingsForm] = useState({ companyName: "Apex Capital Lending", email: "admin@apexcapital.com" });
+
+  // ─── COMPUTED LIVE STATS for every loan ───
+  const loanStats = useMemo(() => {
+    const stats = {};
+    loans.forEach(l => {
+      const loanPmts = payments[l.id] || [];
+      const termLen = l.termMonths || 12;
+      const sched = buildAmortSchedule(l.originalPrincipal, l.interestRate, termLen, l.originationDate, l.interestOnly, loanPmts);
+      const paidRows = sched.filter(s => s.status === "paid" || s.status === "partial");
+      const missedRows = sched.filter(s => s.status === "missed");
+      const paidCount = paidRows.length;
+      const totalPaid = paidRows.reduce((s, r) => s + (r.actualPayment || 0), 0);
+      
+      // Live balance: last row with an actual payment determines real balance
+      const lastActual = [...sched].reverse().find(s => s.actualBalance != null);
+      const liveBalance = l.status === "paid-off" ? 0 : lastActual ? lastActual.actualBalance : l.originalPrincipal;
+      
+      const nextDue = sched.find(s => s.status === "due" || s.status === "scheduled");
+      const hasPastDue = sched.some(s => s.status === "due" && daysBetween(s.dueDate, today) > (l.gracePeriodDays || 15));
+      const partialRows = sched.filter(s => s.status === "partial");
+      const liveStatus = l.status === "paid-off" ? "paid-off" : liveBalance <= 0.01 ? "paid-off" : hasPastDue || missedRows.length > 0 ? "past-due" : partialRows.length > 0 ? "current" : "current";
+
+      stats[l.id] = { liveBalance, paidCount, totalPaid, nextDue, sched, liveStatus };
+    });
+    return stats;
+  }, [loans, payments]);
+
+  // Helper to get live balance for any loan
+  const lb = (loan) => loanStats[loan.id]?.liveBalance ?? loan.originalPrincipal;
+
+  // Compliance mode activates automatically when any officer loan exists
+  const complianceOn = loans.some(l => l.isOfficerLoan) || (newLoanForm && newLoanForm.isOfficerLoan);
+
+  const visibleLoans = loans;
+
+  const activeLoans = visibleLoans.filter(l => (loanStats[l.id]?.liveStatus || l.status) !== "paid-off");
+  const totalBalance = activeLoans.reduce((s, l) => s + lb(l), 0);
+  const pastDueLoans = activeLoans.filter(l => (loanStats[l.id]?.liveStatus || l.status) === "past-due");
+  
+  const totalMonthlyExpected = activeLoans.reduce((s, l) => {
+    if (l.termType === "demand") return s;
+    return s + calcPayment(lb(l), l.interestRate, l.termMonths, l.interestOnly);
+  }, 0);
+
+  const complianceFlags = useMemo(() => {
+    if (!complianceOn) return [];
+    const officerLoans = loans.filter(l => l.isOfficerLoan);
+    return officerLoans.flatMap(l => checkCompliance(l, loans, loanStats).map(f => ({ ...f, loan: l })));
+  }, [complianceOn, loans, loanStats]);
+
+  const imputed = complianceFlags.filter(f => f.imputed).reduce((s, f) => s + f.imputed, 0);
+  const officerLoans = loans.filter(l => l.isOfficerLoan);
+  const compliantCount = officerLoans.filter(l => checkCompliance(l, loans, loanStats).filter(f => f.severity !== "info").length === 0).length;
+
+  const openLoan = useCallback((id) => { setSelectedLoanId(id); setView("loanDetail"); setShowFullSchedule(false); setShowFullHistory(false); }, []);
+  
+  const recordPayment = useCallback((loanId, period, amount) => {
+    setPayments(prev => {
+      const loanPayments = [...(prev[loanId] || [])];
+      const existing = loanPayments.findIndex(p => p.period === period);
+      const loan = loans.find(l => l.id === loanId);
+      const date = addMonths(loan.originationDate, period);
+      if (existing >= 0) loanPayments[existing] = { period, amount, date };
+      else loanPayments.push({ period, amount, date });
+      return { ...prev, [loanId]: loanPayments };
+    });
+    if (amount === 0) {
+      setLoans(prev => prev.map(l => l.id === loanId ? { ...l, status: "past-due" } : l));
+    }
+    setPaymentModal(null);
+  }, [loans]);
+
+  const createLoan = useCallback((form) => {
+    const id = "L" + String(loans.length + 1).padStart(3, "0");
+    const pmt = calcPayment(parseFloat(form.principal), parseFloat(form.rate), parseInt(form.term), form.interestOnly);
+    const newLoan = {
+      id,
+      lenderName: form.lender,
+      borrowerName: form.borrower,
+      propertyAddress: form.isOfficerLoan ? "" : form.address,
+      entityName: form.isOfficerLoan ? (form.direction === "corp-to-shareholder" ? form.lender : form.borrower) : undefined,
+      loanType: form.isOfficerLoan ? "Officer Loan" : form.loanType,
+      originalPrincipal: parseFloat(form.principal),
+      currentBalance: parseFloat(form.principal),
+      interestRate: parseFloat(form.rate),
+      termMonths: form.termType === "demand" ? 0 : parseInt(form.term),
+      originationDate: form.originationDate,
+      maturityDate: form.termType === "demand" ? undefined : addMonths(form.originationDate, parseInt(form.term)),
+      paymentFrequency: form.frequency,
+      interestOnly: form.interestOnly,
+      status: "current",
+      gracePeriodDays: 15,
+      lateFeePercent: 5,
+      isOfficerLoan: !!form.isOfficerLoan,
+      termType: form.termType || "term",
+      direction: form.direction || undefined,
+      entityType: form.entityType || undefined,
+      documentation: form.isOfficerLoan ? {
+        promissoryNote: !!form.docPromissory, fixedMaturity: form.termType !== "demand", statedRate: true,
+        fixedSchedule: form.termType !== "demand", actualPayments: false, collateral: !!form.docCollateral,
+        abilityToRepay: true, armsLength: false, boardResolution: !!form.docBoard,
+        recordedOnBooks: true, treatedAsDebtor: true, enforcedTerms: false,
+        reasonableDTE: true, noRollover: true, ceilingOnAmount: true, outsideFinancing: false,
+      } : undefined,
+    };
+    setLoans(prev => [...prev, newLoan]);
+    setNewLoanForm(null);
+    openLoan(id);
+  }, [loans, openLoan]);
+
+  const deletePayment = useCallback((loanId, period) => {
+    setPayments(prev => {
+      const loanPayments = (prev[loanId] || []).filter(p => p.period !== period);
+      return { ...prev, [loanId]: loanPayments };
+    });
+    setPaymentModal(null);
+  }, []);
+
+  // ─── Dashboard sections ───
+  const dashboardData = useMemo(() => {
+    const paymentItems = [];
+    const alertItems = [];
+    
+    activeLoans.forEach(l => {
+      const sched = buildAmortSchedule(l.originalPrincipal, l.interestRate, l.termMonths || 12, l.originationDate, l.interestOnly, payments[l.id] || []);
+      
+      // Past due — consolidated per loan
+      const pastDuePeriods = sched.filter(s => s.status === "due" && daysBetween(s.dueDate, today) > (l.gracePeriodDays || 15));
+      if (pastDuePeriods.length > 0) {
+        const totalOwed = pastDuePeriods.reduce((s, p) => s + p.scheduledPayment, 0);
+        paymentItems.push({ type: "past-due", loan: l, count: pastDuePeriods.length, totalOwed, oldestDate: pastDuePeriods[0].dueDate, priority: 1 });
+      }
+
+      // Upcoming this week
+      const upcoming = sched.filter(s => s.status === "scheduled" && daysBetween(today, s.dueDate) <= 7 && daysBetween(today, s.dueDate) >= 0);
+      if (upcoming.length > 0) {
+        paymentItems.push({ type: "upcoming", loan: l, period: upcoming[0], priority: 2 });
+      }
+
+      // Inactive loans (no payment in 60+ days)
+      const allPaid = (payments[l.id] || []);
+      if (allPaid.length > 0) {
+        const lastDate = allPaid.reduce((m, p) => p.date > m ? p.date : m, "");
+        if (daysBetween(lastDate, today) > 60) alertItems.push({ type: "inactive", loan: l, lastDate, daysSince: daysBetween(lastDate, today) });
+      }
+
+      // Maturity tracking
+      if (l.maturityDate) {
+        const daysToMaturity = daysBetween(today, l.maturityDate);
+        if (daysToMaturity < 0) {
+          // Past maturity — loan has expired but isn't paid off
+          alertItems.push({ type: "past-maturity", loan: l, daysOver: Math.abs(daysToMaturity), maturityDate: l.maturityDate });
+        } else if (daysToMaturity <= 90) {
+          // Approaching maturity
+          alertItems.push({ type: "maturity", loan: l, daysToMaturity, maturityDate: l.maturityDate });
+        }
+      }
+    });
+
+    // Compliance items — only critical flags, consolidated per loan
+    const compItems = [];
+    if (complianceOn) {
+      const flagsByLoan = {};
+      complianceFlags.filter(f => f.severity === "critical" || f.severity === "warning").forEach(f => {
+        const id = f.loan.id;
+        if (!flagsByLoan[id]) flagsByLoan[id] = { loan: f.loan, flags: [] };
+        flagsByLoan[id].flags.push(f);
+      });
+      Object.values(flagsByLoan).forEach(({ loan, flags }) => {
+        const critCount = flags.filter(f => f.severity === "critical").length;
+        compItems.push({ loan, flags, critCount, totalCount: flags.length });
+      });
+      compItems.sort((a, b) => b.critCount - a.critCount);
+    }
+
+    // Sort: upcoming first (soonest due), then past due by most recent date first
+    paymentItems.sort((a, b) => {
+      if (a.type === "upcoming" && b.type !== "upcoming") return -1;
+      if (a.type !== "upcoming" && b.type === "upcoming") return 1;
+      if (a.type === "upcoming" && b.type === "upcoming") return a.period.dueDate > b.period.dueDate ? 1 : -1;
+      // Past due: most recent oldest date first
+      return (b.oldestDate || "").localeCompare(a.oldestDate || "");
+    });
+    
+    // Sort alerts: past maturity first, then approaching maturity (soonest), then inactive
+    alertItems.sort((a, b) => {
+      const priority = { "past-maturity": 0, "maturity": 1, "inactive": 2 };
+      if (priority[a.type] !== priority[b.type]) return priority[a.type] - priority[b.type];
+      if (a.type === "maturity") return a.daysToMaturity - b.daysToMaturity;
+      return 0;
+    });
+    
+    // Filter alerts to exclude loans already showing in Payments (except maturity alerts)
+    const paymentLoanIds = new Set(paymentItems.map(p => p.loan.id));
+    const filteredAlerts = alertItems.filter(a => a.type === "maturity" || a.type === "past-maturity" || !paymentLoanIds.has(a.loan.id));
+    
+    return { paymentItems, alertItems: filteredAlerts, compItems };
+  }, [activeLoans, payments, complianceOn, complianceFlags]);
+
+  /* ─── NAVIGATION ─── */
+  const navItems = [
+    { id: "dashboard", icon: "📊", label: "Dashboard" },
+    { id: "loans", icon: "💰", label: "Loans" },
+    { id: "borrowers", icon: "👤", label: "Borrowers" },
+    ...(complianceOn ? [
+      { id: "complianceMatrix", icon: "🛡️", label: "Compliance Matrix" },
+      { id: "afrRates", icon: "📈", label: "AFR Rates" },
+    ] : []),
+    { id: "settings", icon: "⚙️", label: "Settings" },
+  ];
+
+  const selectedLoan = loans.find(l => l.id === selectedLoanId);
+  const selectedSchedule = selectedLoan
+    ? buildAmortSchedule(selectedLoan.originalPrincipal, selectedLoan.interestRate, selectedLoan.termMonths || 12, selectedLoan.originationDate, selectedLoan.interestOnly, payments[selectedLoan.id] || [])
+    : [];
+  const selectedFlags = selectedLoan && complianceOn ? checkCompliance(selectedLoan, loans, loanStats) : [];
+
+  /* ═══════════════════════════════════════════════════════════
+     RENDER HELPERS
+     ═══════════════════════════════════════════════════════════ */
+
+  const renderDashboard = () => (
+    <div>
+      <div style={{ display: "flex", gap: 16, flexWrap: "wrap", marginBottom: 24 }}>
+        <StatCard icon="💰" label="TOTAL OUTSTANDING" value={fmt0(totalBalance)} sub={`${activeLoans.length} active loans`} />
+        <StatCard icon="📅" label="MONTHLY EXPECTED" value={fmt0(totalMonthlyExpected)} sub="Next 30 days" />
+        <StatCard icon="⚠️" label="PAST DUE" value={pastDueLoans.length} color={pastDueLoans.length > 0 ? COLORS.red : COLORS.green} sub={pastDueLoans.length > 0 ? `${fmt0(pastDueLoans.reduce((s,l) => s+lb(l), 0))} at risk` : "All current"} />
+        {complianceOn && <StatCard icon="🛡️" label="§7872 EXPOSURE" value={fmt0(imputed)} color={imputed > 0 ? COLORS.amber : COLORS.green} sub={`${compliantCount}/${officerLoans.length} compliant`} />}
+      </div>
+
+      {/* ── RECENT ACTIVITY ── */}
+      <div style={{ background: COLORS.white, borderRadius: 12, border: `1px solid ${COLORS.border}`, padding: 24, marginBottom: 16 }}>
+        <SectionHeader title="Recent Activity" icon="🕐" />
+        {(() => {
+          const activities = [];
+          loans.forEach(l => {
+            activities.push({ type: "created", loan: l, date: l.originationDate, desc: `${l.borrowerName} — ${l.loanType} loan created`, sub: `${l.propertyAddress || l.entityName} · ${fmt(l.originalPrincipal)} · ${fmtPct(l.interestRate)}` });
+            (payments[l.id] || []).forEach(p => {
+              const sched = loanStats[l.id]?.sched || [];
+              const row = sched.find(s => s.period === p.period);
+              const isPmt = p.amount > 0;
+              activities.push({
+                type: isPmt ? "payment" : "missed",
+                loan: l, date: p.date,
+                desc: isPmt ? `${l.borrowerName} — Payment received` : `${l.borrowerName} — Missed payment`,
+                sub: isPmt ? `${fmt(p.amount)} · Period ${p.period}${row && p.amount < row.scheduledPayment * 0.95 ? " (partial)" : ""}` : `Period ${p.period} · ${fmt(row?.scheduledPayment || 0)} expected`,
+              });
+            });
+          });
+          activities.sort((a, b) => b.date.localeCompare(a.date));
+          const recent = activities.slice(0, showFullActivity ? 15 : 5);
+          const totalCount = Math.min(activities.length, 15);
+          const icons = { created: "🆕", payment: "💵", missed: "❌" };
+          const bgColors = { created: COLORS.blueBg, payment: COLORS.greenBg, missed: COLORS.redBg };
+          return recent.length > 0 ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              {recent.map((a, i) => (
+                <div key={i} onClick={() => openLoan(a.loan.id)} style={{
+                  display: "flex", alignItems: "center", gap: 12, padding: "10px 14px", borderRadius: 8,
+                  cursor: "pointer", transition: "background 0.15s",
+                }}
+                  onMouseEnter={e => e.currentTarget.style.background = COLORS.borderLight}
+                  onMouseLeave={e => e.currentTarget.style.background = "transparent"}>
+                  <div style={{ width: 32, height: 32, borderRadius: 8, background: bgColors[a.type], display: "flex", alignItems: "center", justifyContent: "center", fontSize: 14, flexShrink: 0 }}>
+                    {icons[a.type]}
+                  </div>
+                  <div style={{ flex: 1 }}>
+                    <div style={{ fontSize: 13, fontWeight: 600, color: COLORS.text }}>{a.desc}</div>
+                    <div style={{ fontSize: 12, color: COLORS.textMuted }}>{a.sub}</div>
+                  </div>
+                  <div style={{ fontSize: 12, color: COLORS.textLight, whiteSpace: "nowrap" }}>{fmtDate(a.date)}</div>
+                </div>
+              ))}
+              {totalCount > 5 && (
+                <div onClick={() => setShowFullActivity(!showFullActivity)} style={{ cursor: "pointer", fontSize: 13, fontWeight: 600, color: COLORS.blue, padding: "8px 0", textAlign: "center" }}>
+                  {showFullActivity ? "▾ Show less" : `▸ Show more (${totalCount - 5} more)`}
+                </div>
+              )}
+            </div>
+          ) : (
+            <div style={{ padding: 30, textAlign: "center", color: COLORS.textMuted, fontSize: 13 }}>No activity yet. Create a loan to get started.</div>
+          );
+        })()}
+      </div>
+
+      {/* ── PAYMENTS SECTION ── */}
+      {dashboardData.paymentItems.length > 0 && (
+        <div style={{ background: COLORS.white, borderRadius: 12, border: `1px solid ${COLORS.border}`, padding: 24, marginBottom: 16 }}>
+          <SectionHeader title="Payments" icon="💳" />
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            {dashboardData.paymentItems.slice(0, showFullAttention ? 999 : 3).map((item, i) => (
+              <div key={i} onClick={() => openLoan(item.loan.id)} style={{
+                display: "flex", alignItems: "center", gap: 12, padding: "12px 16px", borderRadius: 8,
+                background: item.type === "past-due" ? COLORS.redBg : COLORS.amberBg,
+                cursor: "pointer", transition: "all 0.15s",
+              }}>
+                <span style={{ fontSize: 16 }}>{item.type === "past-due" ? "🔴" : "🟡"}</span>
+                <div style={{ flex: 1 }}>
+                  <div style={{ fontSize: 13, fontWeight: 600, color: COLORS.text }}>
+                    {item.type === "past-due" && `${item.loan.borrowerName} — ${item.count} payment${item.count > 1 ? "s" : ""} past due`}
+                    {item.type === "upcoming" && `${item.loan.borrowerName} — Payment due ${fmtDate(item.period.dueDate)}`}
+                  </div>
+                  <div style={{ fontSize: 12, color: COLORS.textMuted }}>
+                    {item.type === "past-due" && `${fmt(item.totalOwed)} outstanding · oldest: ${fmtDate(item.oldestDate)}`}
+                    {item.type === "upcoming" && `${fmt(item.period.scheduledPayment)} scheduled`}
+                  </div>
+                </div>
+                <span style={{ color: COLORS.textLight, fontSize: 18 }}>›</span>
+              </div>
+            ))}
+            {dashboardData.paymentItems.length > 3 && (
+              <div onClick={() => setShowFullAttention(!showFullAttention)} style={{ cursor: "pointer", fontSize: 13, fontWeight: 600, color: COLORS.blue, padding: "8px 0", textAlign: "center" }}>
+                {showFullAttention ? "▾ Show less" : `▸ ${dashboardData.paymentItems.length - 3} more`}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ── LOAN ALERTS SECTION ── */}
+      {dashboardData.alertItems.length > 0 && (
+        <div style={{ background: COLORS.white, borderRadius: 12, border: `1px solid ${COLORS.border}`, padding: 24, marginBottom: 16 }}>
+          <SectionHeader title="Loan Alerts" icon="⚠️" />
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            {dashboardData.alertItems.map((item, i) => (
+              <div key={i} onClick={() => openLoan(item.loan.id)} style={{
+                display: "flex", alignItems: "center", gap: 12, padding: "12px 16px", borderRadius: 8,
+                background: item.type === "past-maturity" ? COLORS.redBg : item.type === "maturity" ? COLORS.amberBg : COLORS.borderLight,
+                cursor: "pointer", transition: "all 0.15s",
+              }}>
+                <span style={{ fontSize: 16 }}>{item.type === "past-maturity" ? "🔴" : item.type === "maturity" ? "📅" : "⏸️"}</span>
+                <div style={{ flex: 1 }}>
+                  <div style={{ fontSize: 13, fontWeight: 600, color: COLORS.text }}>
+                    {item.type === "past-maturity" && `${item.loan.borrowerName} — Past maturity by ${item.daysOver} days`}
+                    {item.type === "maturity" && `${item.loan.borrowerName} — Matures in ${item.daysToMaturity} days`}
+                    {item.type === "inactive" && `${item.loan.borrowerName} — No payment in ${item.daysSince} days`}
+                  </div>
+                  <div style={{ fontSize: 12, color: COLORS.textMuted }}>
+                    {item.loan.propertyAddress || item.loan.entityName} · {fmt(lb(item.loan))} balance{item.maturityDate ? ` · ${item.type === "past-maturity" ? "matured" : "due"} ${fmtDate(item.maturityDate)}` : ""}
+                  </div>
+                </div>
+                <span style={{ color: COLORS.textLight, fontSize: 18 }}>›</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* ── COMPLIANCE ISSUES SECTION ── */}
+      {dashboardData.compItems.length > 0 && (
+        <div style={{ background: COLORS.white, borderRadius: 12, border: `1px solid ${COLORS.border}`, padding: 24, marginBottom: 16 }}>
+          <SectionHeader title="Compliance Issues" icon="🛡️" />
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            {dashboardData.compItems.map((item, i) => (
+              <div key={i} onClick={() => openLoan(item.loan.id)} style={{
+                display: "flex", alignItems: "center", gap: 12, padding: "12px 16px", borderRadius: 8,
+                background: item.critCount > 0 ? COLORS.redBg : COLORS.amberBg,
+                cursor: "pointer", transition: "all 0.15s",
+              }}>
+                <span style={{ fontSize: 16 }}>🛡️</span>
+                <div style={{ flex: 1 }}>
+                  <div style={{ fontSize: 13, fontWeight: 600, color: COLORS.text }}>
+                    {item.loan.borrowerName} — {item.totalCount} compliance issue{item.totalCount > 1 ? "s" : ""}
+                  </div>
+                  <div style={{ fontSize: 12, color: COLORS.textMuted }}>
+                    {item.flags.slice(0, 2).map(f => f.title).join(", ")}{item.flags.length > 2 ? `, +${item.flags.length - 2} more` : ""}
+                  </div>
+                </div>
+                <span style={{ color: COLORS.textLight, fontSize: 18 }}>›</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {newLoanForm && (newLoanForm.borrower || newLoanForm.lender || newLoanForm.principal) && (
+        <div onClick={() => setView("newLoan")} style={{
+          display: "flex", justifyContent: "space-between", alignItems: "center",
+          padding: "14px 20px", marginBottom: 16, borderRadius: 10, cursor: "pointer",
+          background: COLORS.blueBg, border: `1px solid ${COLORS.blueBorder}`, transition: "all 0.15s",
+        }}
+          onMouseEnter={e => e.currentTarget.style.background = "#DBEAFE"}
+          onMouseLeave={e => e.currentTarget.style.background = COLORS.blueBg}>
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <span style={{ fontSize: 16 }}>📝</span>
+            <div>
+              <div style={{ fontSize: 14, fontWeight: 600, color: COLORS.navy }}>Draft loan in progress</div>
+              <div style={{ fontSize: 12, color: COLORS.textMuted }}>
+                {[newLoanForm.borrower, newLoanForm.lender, newLoanForm.principal ? fmt(parseFloat(newLoanForm.principal)) : ""].filter(Boolean).join(" · ") || "Untitled draft"}
+              </div>
+            </div>
+          </div>
+          <span style={{ fontSize: 13, fontWeight: 600, color: COLORS.blue }}>Resume →</span>
+        </div>
+      )}
+
+    </div>
+  );
+
+  const renderLoanDetail = () => {
+    if (!selectedLoan) return <EmptyState icon="🔍" title="Loan not found" sub="Select a loan from the list" />;
+    const l = selectedLoan;
+    const st = loanStats[l.id] || {};
+    const sched = selectedSchedule;
+    const paidCount = st.paidCount || 0;
+    const totalPaid = st.totalPaid || 0;
+    const nextDue = st.nextDue;
+    const upcoming = sched.filter(s => s.status === "due" || s.status === "scheduled").slice(0, 3);
+    const history = sched.filter(s => s.status === "paid" || s.status === "partial" || s.status === "missed").reverse();
+    const future = sched.filter(s => s.status === "scheduled");
+    const liveBalance = lb(l);
+    const liveStatus = st.liveStatus || l.status;
+
+    const currentActualBal = [...sched].reverse().find(s => s.actualBalance != null);
+    const currentSchedBal = [...sched].reverse().find(s => s.status === "paid" || s.status === "partial" || s.status === "missed");
+    const driftAmt = currentActualBal && currentSchedBal ? currentActualBal.actualBalance - currentSchedBal.scheduledBalance : 0;
+
+    // Tab balance: total owed (all scheduled payments due by today) minus total received
+    const totalBilled = sched.filter(s => s.dueDate <= today).reduce((s, r) => s + r.scheduledPayment, 0);
+    const totalReceived = sched.filter(s => s.actualPayment != null).reduce((s, r) => s + r.actualPayment, 0);
+    const tabBalance = totalBilled - totalReceived;
+
+    const interestEarned = sched.filter(s => s.actualInterest != null).reduce((s, r) => s + r.actualInterest, 0);
+    const totalDueCount = history.length;
+    const onTimeCount = sched.filter(s => s.status === "paid").length;
+    const onTimeRate = totalDueCount > 0 ? Math.round((onTimeCount / totalDueCount) * 100) : 100;
+
+    return (
+      <div>
+        <div style={{ marginBottom: 16, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <Btn variant="ghost" onClick={() => setView("loans")} size="sm">← Back to Loans</Btn>
+          {complianceOn && l.isOfficerLoan && (
+            <Btn variant="primary" size="sm" onClick={() => setView("yearEndPackage")}>📄 Year-End Package</Btn>
+          )}
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 8 }}>
+          <h1 style={{ fontSize: 22, fontWeight: 700, margin: 0 }}>{l.borrowerName}</h1>
+          <Badge status={liveStatus} size="md" />
+          {complianceOn && l.isOfficerLoan && selectedFlags.length > 0 && (
+            <Badge status={selectedFlags.some(f => f.severity === "critical") ? "critical" : "warning"} size="md" />
+          )}
+        </div>
+        <div style={{ fontSize: 14, color: COLORS.textMuted, marginBottom: 24 }}>
+          {l.propertyAddress || l.entityName} · {l.loanType} · {fmtPct(l.interestRate)}{l.interestOnly ? " · Interest Only" : ""}
+          {l.lenderName && <span> · Lender: <span style={{ fontWeight: 600, color: COLORS.text }}>{l.lenderName}</span></span>}
+        </div>
+
+        <div style={{ display: "flex", gap: 16, flexWrap: "wrap", marginBottom: 24 }}>
+            <StatCard label="AMOUNT DUE" icon="🧾" 
+              value={tabBalance < -0.01 ? `-${fmt(Math.abs(tabBalance))} credit` : tabBalance > 0.01 ? fmt(tabBalance) : "$0.00"} 
+              color={tabBalance > 0.01 ? COLORS.red : COLORS.green} 
+              sub={tabBalance > 0.01 ? "Outstanding balance" : "Paid in full"} />
+            <StatCard label="INTEREST EARNED" value={fmt(interestEarned)} icon="📈" color={COLORS.green} sub={`${fmtPct(l.interestRate)} annual rate`} />
+            <StatCard label="ON-TIME RATE" value={`${onTimeRate}%`} icon="📋" color={onTimeRate >= 90 ? COLORS.green : onTimeRate >= 70 ? COLORS.amber : COLORS.red} sub={`${onTimeCount} of ${totalDueCount} payments`} />
+            <StatCard label="NEXT DUE" value={nextDue ? fmtDate(nextDue.dueDate) : "—"} icon="📅" sub={nextDue ? fmt(nextDue.scheduledPayment) : ""} />
+          </div>
+
+        {/* ── LOAN LEDGER ── */}
+        <div style={{ background: COLORS.white, borderRadius: 12, border: `1px solid ${COLORS.border}`, padding: 24, marginBottom: 24 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
+            <h2 style={{ fontSize: 18, fontWeight: 700, margin: 0 }}>📒 Loan Ledger</h2>
+            {Math.abs(driftAmt) > 1 && (
+              <div style={{
+                padding: "4px 12px", borderRadius: 20, fontSize: 12, fontWeight: 600,
+                background: driftAmt > 0 ? COLORS.redBg : COLORS.greenBg,
+                color: driftAmt > 0 ? COLORS.red : COLORS.green,
+              }}>
+                {driftAmt > 0 ? `▲ ${fmt(driftAmt)} behind schedule` : `▼ ${fmt(Math.abs(driftAmt))} ahead of schedule`}
+              </div>
+            )}
+          </div>
+
+          {/* Upcoming */}
+          {upcoming.length > 0 && (
+            <div style={{ marginBottom: 20 }}>
+              <div style={{ fontSize: 12, fontWeight: 600, color: COLORS.textMuted, marginBottom: 8, textTransform: "uppercase", letterSpacing: 0.5 }}>Upcoming / Due</div>
+              {upcoming.map(row => (
+                <div key={row.period} style={{
+                  display: "grid", gridTemplateColumns: "50px 100px 70px 110px 110px 110px 1fr 100px", alignItems: "center",
+                  padding: "12px 12px", borderRadius: 8, marginBottom: 4,
+                  background: row.status === "due" ? COLORS.amberBg : COLORS.borderLight,
+                  border: row.status === "due" ? `1px solid ${COLORS.amberBorder}` : `1px solid ${COLORS.border}`,
+                }}>
+                  <span style={{ fontSize: 12, color: COLORS.textMuted }}>#{row.period}</span>
+                  <span style={{ fontSize: 13, fontWeight: 500 }}>{fmtDate(row.dueDate)}</span>
+                  <Badge status={row.status} />
+                  <span style={{ fontSize: 13, fontVariantNumeric: "tabular-nums", fontWeight: 600 }}>{fmt(row.scheduledPayment)}</span>
+                  <span style={{ fontSize: 11, color: COLORS.textMuted }}>{fmt(row.interest)} int</span>
+                  <span style={{ fontSize: 11, color: COLORS.textMuted }}>{fmt(row.scheduledPrincipal)} prin</span>
+                  <span style={{ fontSize: 13, fontVariantNumeric: "tabular-nums" }}>{fmt(row.scheduledBalance)} bal</span>
+                  <Btn size="sm" onClick={() => setPaymentModal({ loanId: l.id, period: row.period, amount: row.scheduledPayment.toFixed(2), dueDate: row.dueDate, interest: row.interest })}>Record</Btn>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Future schedule */}
+          {future.length > 3 && (
+            <div style={{ marginBottom: 20 }}>
+              <div onClick={() => setShowFullSchedule(!showFullSchedule)} style={{ cursor: "pointer", fontSize: 13, fontWeight: 600, color: COLORS.blue, padding: "8px 0" }}>
+                {showFullSchedule ? "▾ Hide" : "▸ Show"} full schedule ({future.length - 3} more periods)
+              </div>
+              {showFullSchedule && future.slice(3).map(row => (
+                <div key={row.period} style={{
+                  display: "grid", gridTemplateColumns: "50px 100px 70px 110px 110px 110px 1fr", alignItems: "center",
+                  padding: "8px 12px", borderBottom: `1px solid ${COLORS.borderLight}`, fontSize: 13,
+                }}>
+                  <span style={{ color: COLORS.textMuted, fontSize: 12 }}>#{row.period}</span>
+                  <span>{fmtDate(row.dueDate)}</span>
+                  <Badge status="scheduled" />
+                  <span style={{ fontVariantNumeric: "tabular-nums" }}>{fmt(row.scheduledPayment)}</span>
+                  <span style={{ color: COLORS.textMuted, fontSize: 11 }}>{fmt(row.interest)} int</span>
+                  <span style={{ color: COLORS.textMuted, fontSize: 11 }}>{fmt(row.scheduledPrincipal)} prin</span>
+                  <span style={{ fontVariantNumeric: "tabular-nums" }}>{fmt(row.scheduledBalance)}</span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Payment history */}
+          {history.length > 0 && (
+            <div>
+              <div style={{ fontSize: 12, fontWeight: 600, color: COLORS.textMuted, marginBottom: 8, textTransform: "uppercase", letterSpacing: 0.5 }}>Payment History</div>
+              {history.slice(0, showFullHistory ? 999 : 3).map(row => (
+                <div key={row.period} style={{
+                  display: "grid", gridTemplateColumns: "50px 100px 70px 110px 110px 110px 1fr 80px", alignItems: "center",
+                  padding: "10px 12px", borderBottom: `1px solid ${COLORS.borderLight}`, fontSize: 13,
+                  background: row.status === "partial" ? COLORS.amberBg : row.status === "missed" ? COLORS.redBg : "transparent",
+                }}>
+                  <span style={{ color: COLORS.textMuted, fontSize: 12 }}>#{row.period}</span>
+                  <span>{fmtDate(row.dueDate)}</span>
+                  <Badge status={row.status} />
+                  <span style={{ fontVariantNumeric: "tabular-nums", fontWeight: 600 }}>{fmt(row.actualPayment)}</span>
+                  <span style={{ color: COLORS.textMuted, fontSize: 11 }}>{fmt(row.actualInterest)} int</span>
+                  <span style={{ color: COLORS.textMuted, fontSize: 11 }}>{fmt(row.actualPrincipal)} prin</span>
+                  <span style={{ fontVariantNumeric: "tabular-nums" }}>
+                    {fmt(row.actualBalance)}
+                    {row.status === "partial" && <span style={{ display: "block", fontSize: 10, color: COLORS.amber, fontWeight: 600 }}>−{fmt(row.scheduledPayment - row.actualPayment)} short</span>}
+                  </span>
+                  <Btn size="sm" variant="secondary" onClick={() => setPaymentModal({ loanId: l.id, period: row.period, amount: String(row.actualPayment != null ? row.actualPayment.toFixed(2) : "0"), dueDate: row.dueDate, interest: row.interest, isEdit: true })}>Edit</Btn>
+                </div>
+              ))}
+              {history.length > 3 && (
+                <div onClick={() => setShowFullHistory(!showFullHistory)} style={{ cursor: "pointer", fontSize: 13, fontWeight: 600, color: COLORS.blue, padding: "8px 0" }}>
+                  {showFullHistory ? "▾ Show less" : `▸ Show all ${history.length} payments`}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* ── COMPLIANCE ANALYSIS (Tier 2) ── */}
+        {complianceOn && l.isOfficerLoan && (
+          <div style={{ background: COLORS.white, borderRadius: 12, border: `1px solid ${COLORS.border}`, padding: 24, marginBottom: 24 }}>
+            <SectionHeader title="Compliance Analysis" icon="🛡️" />
+            {selectedFlags.length === 0 ? (
+              <div style={{ padding: 20, background: COLORS.greenBg, borderRadius: 8, border: `1px solid ${COLORS.greenBorder}`, color: COLORS.green, fontWeight: 600, fontSize: 14 }}>
+                ✓ All compliance checks passed
+              </div>
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                {selectedFlags.map((f, i) => (
+                  <div key={i} style={{
+                    padding: 16, borderRadius: 8,
+                    background: f.severity === "critical" ? COLORS.redBg : f.severity === "warning" ? COLORS.amberBg : COLORS.blueBg,
+                    border: `1px solid ${f.severity === "critical" ? COLORS.redBorder : f.severity === "warning" ? COLORS.amberBorder : COLORS.blueBorder}`,
+                  }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
+                      <Badge status={f.severity} />
+                      <span style={{ fontWeight: 700, fontSize: 14, color: COLORS.text }}>{f.title}</span>
+                      <span style={{ fontSize: 11, color: COLORS.textMuted, marginLeft: "auto", fontFamily: "monospace" }}>{f.code}</span>
+                    </div>
+                    <div style={{ fontSize: 13, color: COLORS.text, lineHeight: 1.5 }}>{f.detail}</div>
+                    {f.classification && (
+                      <div style={{ fontSize: 12, fontWeight: 600, color: COLORS.navy, marginTop: 8, padding: "4px 10px", background: "#E8EDF5", borderRadius: 4, display: "inline-block" }}>
+                        Classification: {f.classification}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* Fin Hay Checklist */}
+            {l.documentation && (
+              <div style={{ marginTop: 24 }}>
+                <h3 style={{ fontSize: 15, fontWeight: 700, marginBottom: 12, color: COLORS.text }}>Fin Hay Bona Fide Debt Checklist</h3>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+                  {FIN_HAY_FACTORS.map((factor, i) => {
+                    const keys = Object.keys(l.documentation);
+                    const met = keys[i] ? l.documentation[keys[i]] : false;
+                    return (
+                      <div key={i} style={{ display: "flex", alignItems: "center", gap: 8, padding: "6px 10px", borderRadius: 6, background: met ? COLORS.greenBg : COLORS.redBg, fontSize: 12 }}>
+                        <span style={{ fontWeight: 700, fontSize: 14 }}>{met ? "✓" : "✗"}</span>
+                        <span style={{ color: COLORS.text }}>{factor}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+                <div style={{ marginTop: 10, fontSize: 13, fontWeight: 600, color: COLORS.text }}>
+                  Score: {Object.values(l.documentation).filter(Boolean).length} / {FIN_HAY_FACTORS.length} factors met
+                </div>
+              </div>
+            )}
+            <div style={{ marginTop: 20 }}>
+              <Btn variant="primary" size="lg" onClick={() => setView("yearEndPackage")}>📄 Generate Year-End Compliance Package</Btn>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderYearEndPackage = () => {
+    if (!selectedLoan) return <EmptyState icon="🔍" title="No loan selected" sub="Select a loan first" />;
+    const l = selectedLoan;
+    const st = loanStats[l.id] || {};
+    const sched = selectedSchedule;
+    const flags = checkCompliance(l, loans, loanStats);
+    const doc = l.documentation || {};
+    const finHayMet = Object.values(doc).filter(Boolean).length;
+    const liveBalance = lb(l);
+
+    // Year-end calculations (assuming tax year 2025)
+    const taxYear = "2025";
+    const yearPayments = sched.filter(s => (s.status === "paid" || s.status === "partial") && s.dueDate >= `${taxYear}-01-01` && s.dueDate <= `${taxYear}-12-31`);
+    const yearInterest = yearPayments.reduce((s, r) => s + (r.actualInterest || 0), 0);
+    const yearPrincipal = yearPayments.reduce((s, r) => s + (r.actualPrincipal || 0), 0);
+    const yearTotal = yearPayments.reduce((s, r) => s + (r.actualPayment || 0), 0);
+    const yearMissed = sched.filter(s => s.status === "missed" && s.dueDate >= `${taxYear}-01-01` && s.dueDate <= `${taxYear}-12-31`).length;
+    
+    const afr = l.termType === "demand" ? getCurrentAFR() : getAFRForDate(l.originationDate);
+    const applicable = l.termType === "demand" ? { rate: afr.short, label: "Short-term" } : getApplicableAFR(l.termMonths || 60, afr);
+    const belowAFR = l.interestRate < applicable.rate;
+    const imputedAnnual = belowAFR ? liveBalance * ((applicable.rate - l.interestRate) / 100) : 0;
+
+    const allPayments = sched.filter(s => s.status === "paid" || s.status === "partial" || s.status === "missed");
+    const onTimeCount = sched.filter(s => s.status === "paid").length;
+
+    const sectionStyle = { marginBottom: 28 };
+    const tableStyle = { width: "100%", borderCollapse: "collapse", fontSize: 13 };
+    const thStyle = { textAlign: "left", padding: "8px 12px", borderBottom: `2px solid ${COLORS.border}`, fontSize: 11, fontWeight: 600, color: COLORS.textMuted, textTransform: "uppercase" };
+    const tdStyle = { padding: "8px 12px", borderBottom: `1px solid ${COLORS.borderLight}` };
+    const tdRight = { ...tdStyle, textAlign: "right", fontVariantNumeric: "tabular-nums" };
+    const rowLabel = { ...tdStyle, color: COLORS.textMuted, fontSize: 13 };
+    const rowValue = { ...tdRight, fontWeight: 600, fontSize: 14 };
+
+    return (
+      <div>
+        <div style={{ marginBottom: 16, display: "flex", gap: 12 }}>
+          <Btn variant="ghost" onClick={() => setView("loanDetail")} size="sm">← Back to Loan Detail</Btn>
+        </div>
+
+        <div style={{ background: COLORS.white, borderRadius: 12, border: `1px solid ${COLORS.border}`, padding: "40px 48px", maxWidth: 900, margin: "0 auto" }}>
+          
+          {/* REPORT HEADER */}
+          <div style={{ textAlign: "center", marginBottom: 32, paddingBottom: 24, borderBottom: `2px solid ${COLORS.navy}` }}>
+            <div style={{ fontSize: 11, fontWeight: 600, color: COLORS.textMuted, textTransform: "uppercase", letterSpacing: 1.5, marginBottom: 8 }}>Year-End Compliance Package</div>
+            <h1 style={{ fontSize: 24, fontWeight: 700, margin: "0 0 4px 0", color: COLORS.navy }}>
+              {l.entityName || l.borrowerName}
+            </h1>
+            <div style={{ fontSize: 14, color: COLORS.textMuted }}>
+              Tax Year {taxYear} · Prepared {fmtDate(today)}
+            </div>
+            <div style={{ fontSize: 13, color: COLORS.textMuted, marginTop: 4 }}>
+              {settingsForm.companyName}
+            </div>
+          </div>
+
+          {/* LOAN SUMMARY */}
+          <div style={sectionStyle}>
+            <h2 style={{ fontSize: 16, fontWeight: 700, color: COLORS.navy, margin: "0 0 12px 0", paddingBottom: 6, borderBottom: `1px solid ${COLORS.border}` }}>1. Loan Summary</h2>
+            <table style={tableStyle}>
+              <tbody>
+                <tr><td style={rowLabel}>Borrower</td><td style={rowValue}>{l.borrowerName}</td></tr>
+                <tr><td style={rowLabel}>Lender / Entity</td><td style={rowValue}>{l.entityName || settingsForm.companyName}</td></tr>
+                <tr><td style={rowLabel}>Direction</td><td style={rowValue}>{l.direction === "corp-to-shareholder" ? "Corporation → Shareholder" : l.direction === "shareholder-to-corp" ? "Shareholder → Corporation" : "Lender → Borrower"}</td></tr>
+                <tr><td style={rowLabel}>Entity Type</td><td style={rowValue}>{l.entityType || "N/A"}</td></tr>
+                <tr><td style={rowLabel}>Loan Type</td><td style={rowValue}>{l.termType === "demand" ? "Demand Loan" : `Term Loan (${l.termMonths} months)`}</td></tr>
+                <tr><td style={rowLabel}>Original Principal</td><td style={rowValue}>{fmt(l.originalPrincipal)}</td></tr>
+                <tr><td style={rowLabel}>Outstanding Balance (as of {fmtDate(today)})</td><td style={rowValue}>{fmt(liveBalance)}</td></tr>
+                <tr><td style={rowLabel}>Stated Interest Rate</td><td style={rowValue}>{fmtPct(l.interestRate)}</td></tr>
+                <tr><td style={rowLabel}>Applicable Federal Rate ({applicable.label})</td><td style={rowValue}>{fmtPct(applicable.rate)}</td></tr>
+                <tr><td style={rowLabel}>Origination Date</td><td style={rowValue}>{fmtDate(l.originationDate)}</td></tr>
+                <tr><td style={rowLabel}>Maturity Date</td><td style={rowValue}>{l.maturityDate ? fmtDate(l.maturityDate) : "On Demand"}</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          {/* INTEREST & PAYMENT SUMMARY */}
+          <div style={sectionStyle}>
+            <h2 style={{ fontSize: 16, fontWeight: 700, color: COLORS.navy, margin: "0 0 12px 0", paddingBottom: 6, borderBottom: `1px solid ${COLORS.border}` }}>2. Tax Year {taxYear} Payment & Interest Summary</h2>
+            <table style={tableStyle}>
+              <tbody>
+                <tr><td style={rowLabel}>Total Payments Received</td><td style={rowValue}>{fmt(yearTotal)}</td></tr>
+                <tr><td style={rowLabel}>— Interest Portion</td><td style={rowValue}>{fmt(yearInterest)}</td></tr>
+                <tr><td style={rowLabel}>— Principal Portion</td><td style={rowValue}>{fmt(yearPrincipal)}</td></tr>
+                <tr><td style={rowLabel}>Payments Made On Time</td><td style={rowValue}>{yearPayments.length} of {yearPayments.length + yearMissed}</td></tr>
+                <tr><td style={rowLabel}>Missed Payments</td><td style={{ ...rowValue, color: yearMissed > 0 ? COLORS.red : COLORS.green }}>{yearMissed}</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          {/* §7872 IMPUTED INTEREST */}
+          <div style={sectionStyle}>
+            <h2 style={{ fontSize: 16, fontWeight: 700, color: COLORS.navy, margin: "0 0 12px 0", paddingBottom: 6, borderBottom: `1px solid ${COLORS.border}` }}>3. IRC §7872 Imputed Interest Analysis</h2>
+            {belowAFR ? (
+              <div>
+                <div style={{ padding: 16, borderRadius: 8, background: COLORS.amberBg, border: `1px solid ${COLORS.amberBorder}`, marginBottom: 12 }}>
+                  <div style={{ fontWeight: 700, fontSize: 14, color: COLORS.amber, marginBottom: 4 }}>⚠ Below-Market Loan Detected</div>
+                  <div style={{ fontSize: 13, lineHeight: 1.6, color: COLORS.text }}>
+                    The stated rate of {fmtPct(l.interestRate)} is below the applicable {applicable.label} AFR of {fmtPct(applicable.rate)} at origination. Under IRC §7872, the differential constitutes foregone interest subject to imputed interest rules.
+                  </div>
+                </div>
+                <table style={tableStyle}>
+                  <tbody>
+                    <tr><td style={rowLabel}>Stated Rate</td><td style={rowValue}>{fmtPct(l.interestRate)}</td></tr>
+                    <tr><td style={rowLabel}>Applicable AFR</td><td style={rowValue}>{fmtPct(applicable.rate)}</td></tr>
+                    <tr><td style={rowLabel}>Rate Differential</td><td style={rowValue}>{fmtPct(applicable.rate - l.interestRate)}</td></tr>
+                    <tr><td style={rowLabel}>Estimated Annual Imputed Interest</td><td style={{ ...rowValue, color: COLORS.red }}>{fmt(imputedAnnual)}</td></tr>
+                    <tr><td style={rowLabel}>Tax Classification</td><td style={rowValue}>
+                      {l.direction === "corp-to-shareholder" ? "Constructive dividend (Corp → Shareholder)" : "Deemed capital contribution (Shareholder → Corp)"}
+                    </td></tr>
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div style={{ padding: 16, borderRadius: 8, background: COLORS.greenBg, border: `1px solid ${COLORS.greenBorder}`, fontSize: 14, fontWeight: 600, color: COLORS.green }}>
+                ✓ Stated rate ({fmtPct(l.interestRate)}) meets or exceeds the applicable {applicable.label} AFR ({fmtPct(applicable.rate)}). No imputed interest required under IRC §7872.
+              </div>
+            )}
+          </div>
+
+          {/* 1099-INT / 1098 */}
+          <div style={sectionStyle}>
+            <h2 style={{ fontSize: 16, fontWeight: 700, color: COLORS.navy, margin: "0 0 12px 0", paddingBottom: 6, borderBottom: `1px solid ${COLORS.border}` }}>4. Information Reporting</h2>
+            <table style={tableStyle}>
+              <tbody>
+                <tr><td style={rowLabel}>Interest Income to Report (1099-INT)</td><td style={rowValue}>{fmt(yearInterest)}</td></tr>
+                {belowAFR && <tr><td style={rowLabel}>Additional Imputed Interest</td><td style={{ ...rowValue, color: COLORS.amber }}>{fmt(imputedAnnual)}</td></tr>}
+                <tr><td style={rowLabel}>Total Reportable Interest</td><td style={{ ...rowValue, fontWeight: 700, fontSize: 16 }}>{fmt(yearInterest + (belowAFR ? imputedAnnual : 0))}</td></tr>
+              </tbody>
+            </table>
+            <div style={{ marginTop: 8, fontSize: 12, color: COLORS.textMuted, lineHeight: 1.5 }}>
+              If total interest paid to a single recipient exceeds $10, a Form 1099-INT must be filed. If the loan is secured by real property, Form 1098 may apply.
+            </div>
+          </div>
+
+          {/* FIN HAY ANALYSIS */}
+          <div style={sectionStyle}>
+            <h2 style={{ fontSize: 16, fontWeight: 700, color: COLORS.navy, margin: "0 0 12px 0", paddingBottom: 6, borderBottom: `1px solid ${COLORS.border}` }}>5. Bona Fide Debt Analysis (Fin Hay Factors)</h2>
+            <div style={{ marginBottom: 12, fontSize: 13, lineHeight: 1.6, color: COLORS.textMuted }}>
+              Under Fin Hay Co. v. Commissioner, courts evaluate 16 factors to determine whether an advance constitutes bona fide debt or a disguised equity contribution/distribution. 
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 16 }}>
+              <div style={{ fontSize: 32, fontWeight: 700, color: finHayMet >= 12 ? COLORS.green : finHayMet >= 8 ? COLORS.amber : COLORS.red }}>
+                {finHayMet}/{FIN_HAY_FACTORS.length}
+              </div>
+              <div>
+                <div style={{ fontSize: 14, fontWeight: 600 }}>Factors Satisfied</div>
+                <div style={{ fontSize: 12, color: COLORS.textMuted }}>
+                  {finHayMet >= 12 ? "Strong debt characterization" : finHayMet >= 8 ? "Moderate risk — strengthen documentation" : "High risk of recharacterization"}
+                </div>
+              </div>
+            </div>
+            <table style={tableStyle}>
+              <thead>
+                <tr>
+                  <th style={{ ...thStyle, width: 40 }}>#</th>
+                  <th style={thStyle}>Factor</th>
+                  <th style={{ ...thStyle, width: 70, textAlign: "center" }}>Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                {FIN_HAY_FACTORS.map((factor, i) => {
+                  const keys = Object.keys(doc);
+                  const met = keys[i] ? doc[keys[i]] : false;
+                  return (
+                    <tr key={i} style={{ background: met ? "transparent" : COLORS.redBg }}>
+                      <td style={{ ...tdStyle, fontSize: 12, color: COLORS.textMuted }}>{i + 1}</td>
+                      <td style={tdStyle}>{factor}</td>
+                      <td style={{ ...tdStyle, textAlign: "center", fontWeight: 700, fontSize: 16, color: met ? COLORS.green : COLORS.red }}>{met ? "✓" : "✗"}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+
+          {/* COMPLIANCE FLAGS */}
+          {flags.length > 0 && (
+            <div style={sectionStyle}>
+              <h2 style={{ fontSize: 16, fontWeight: 700, color: COLORS.navy, margin: "0 0 12px 0", paddingBottom: 6, borderBottom: `1px solid ${COLORS.border}` }}>6. Active Compliance Flags</h2>
+              {flags.map((f, i) => (
+                <div key={i} style={{ padding: 14, borderRadius: 8, marginBottom: 8, background: f.severity === "critical" ? COLORS.redBg : f.severity === "warning" ? COLORS.amberBg : COLORS.blueBg, border: `1px solid ${f.severity === "critical" ? COLORS.redBorder : f.severity === "warning" ? COLORS.amberBorder : COLORS.blueBorder}` }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 4 }}>
+                    <Badge status={f.severity} />
+                    <span style={{ fontWeight: 700, fontSize: 13 }}>{f.title}</span>
+                    <span style={{ fontSize: 11, color: COLORS.textMuted, marginLeft: "auto", fontFamily: "monospace" }}>{f.code}</span>
+                  </div>
+                  <div style={{ fontSize: 12, color: COLORS.text, lineHeight: 1.5 }}>{f.detail}</div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* RECOMMENDED ACTIONS */}
+          <div style={sectionStyle}>
+            <h2 style={{ fontSize: 16, fontWeight: 700, color: COLORS.navy, margin: "0 0 12px 0", paddingBottom: 6, borderBottom: `1px solid ${COLORS.border}` }}>{flags.length > 0 ? "7" : "6"}. Recommended Actions</h2>
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              {!doc.promissoryNote && (
+                <div style={{ display: "flex", gap: 10, padding: "10px 14px", background: COLORS.borderLight, borderRadius: 8, fontSize: 13 }}>
+                  <span style={{ color: COLORS.red, fontWeight: 700 }}>①</span>
+                  <span>Execute a formal promissory note specifying principal, interest rate, maturity date, and repayment schedule. This is the single most important remediation step.</span>
+                </div>
+              )}
+              {!doc.boardResolution && (
+                <div style={{ display: "flex", gap: 10, padding: "10px 14px", background: COLORS.borderLight, borderRadius: 8, fontSize: 13 }}>
+                  <span style={{ color: COLORS.amber, fontWeight: 700 }}>②</span>
+                  <span>Pass a board resolution authorizing this loan, specifying terms and business purpose, and include it in the corporate minute book.</span>
+                </div>
+              )}
+              {belowAFR && (
+                <div style={{ display: "flex", gap: 10, padding: "10px 14px", background: COLORS.borderLight, borderRadius: 8, fontSize: 13 }}>
+                  <span style={{ color: COLORS.amber, fontWeight: 700 }}>③</span>
+                  <span>Consider modifying the loan to charge at least the applicable AFR ({fmtPct(applicable.rate)}), or document {fmt(imputedAnnual)} in annual imputed interest on both parties' tax returns.</span>
+                </div>
+              )}
+              {yearMissed > 0 && (
+                <div style={{ display: "flex", gap: 10, padding: "10px 14px", background: COLORS.borderLight, borderRadius: 8, fontSize: 13 }}>
+                  <span style={{ color: COLORS.red, fontWeight: 700 }}>④</span>
+                  <span>Bring all missed payments current and establish automatic payment mechanisms. Courts heavily weight actual repayment behavior when assessing bona fide debt intent.</span>
+                </div>
+              )}
+              {doc.promissoryNote && doc.boardResolution && !belowAFR && yearMissed === 0 && (
+                <div style={{ padding: 16, background: COLORS.greenBg, borderRadius: 8, border: `1px solid ${COLORS.greenBorder}`, fontSize: 14, fontWeight: 600, color: COLORS.green }}>
+                  ✓ No immediate actions required. Continue making payments per schedule and maintain documentation.
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* FOOTER */}
+          <div style={{ borderTop: `2px solid ${COLORS.navy}`, paddingTop: 16, marginTop: 32, textAlign: "center" }}>
+            <div style={{ fontSize: 11, color: COLORS.textMuted, lineHeight: 1.6 }}>
+              This report was generated by LoanComply on {fmtDate(today)}. It is intended as a compliance monitoring tool and does not constitute legal or tax advice. 
+              Consult a qualified tax professional for guidance on specific reporting obligations.
+            </div>
+            <div style={{ fontSize: 10, color: COLORS.textLight, marginTop: 8 }}>
+              LoanComply · Officer Loan Compliance Module · {settingsForm.companyName}
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  const renderLoans = () => (
+    <div>
+      {newLoanForm && (newLoanForm.borrower || newLoanForm.lender || newLoanForm.principal) && (
+        <div onClick={() => setView("newLoan")} style={{
+          display: "flex", justifyContent: "space-between", alignItems: "center",
+          padding: "14px 20px", marginBottom: 16, borderRadius: 10, cursor: "pointer",
+          background: COLORS.blueBg, border: `1px solid ${COLORS.blueBorder}`, transition: "all 0.15s",
+        }}
+          onMouseEnter={e => e.currentTarget.style.background = "#DBEAFE"}
+          onMouseLeave={e => e.currentTarget.style.background = COLORS.blueBg}>
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <span style={{ fontSize: 16 }}>📝</span>
+            <div>
+              <div style={{ fontSize: 14, fontWeight: 600, color: COLORS.navy }}>You have a draft loan in progress</div>
+              <div style={{ fontSize: 12, color: COLORS.textMuted }}>
+                {[newLoanForm.borrower, newLoanForm.lender, newLoanForm.principal ? fmt(parseFloat(newLoanForm.principal)) : ""].filter(Boolean).join(" · ") || "Untitled draft"}
+              </div>
+            </div>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+            <span style={{ fontSize: 13, fontWeight: 600, color: COLORS.blue }}>Resume →</span>
+            <span onClick={e => { e.stopPropagation(); setNewLoanForm(null); }} style={{ fontSize: 12, color: COLORS.textMuted, padding: "4px 8px", borderRadius: 4 }}
+              onMouseEnter={e => { e.currentTarget.style.background = COLORS.redBg; e.currentTarget.style.color = COLORS.red; }}
+              onMouseLeave={e => { e.currentTarget.style.background = "transparent"; e.currentTarget.style.color = COLORS.textMuted; }}>
+              Discard
+            </span>
+          </div>
+        </div>
+      )}
+      <div style={{ background: COLORS.white, borderRadius: 12, border: `1px solid ${COLORS.border}`, padding: 24 }}>
+        <SectionHeader title="All Loans" icon="💰" action={() => { setNewLoanForm({ lender: "", borrower: "", address: "", loanType: "Purchase", principal: "", rate: "", term: "36", frequency: "Monthly", originationDate: today, interestOnly: false, isOfficerLoan: false, entityName: "", entityType: "S-Corp", direction: "corp-to-shareholder", termType: "term", docPromissory: false, docBoard: false, docCollateral: false }); setView("newLoan"); }} actionLabel="+ New Loan" />
+        <div style={{ overflowX: "auto" }}>
+          <table style={{ width: "100%", borderCollapse: "collapse" }}>
+            <thead>
+              <tr style={{ borderBottom: `2px solid ${COLORS.border}` }}>
+                {["Property / Entity", "Borrower", "Original", "Balance", "Rate", "Term", "Status", ...(complianceOn ? ["Compliance"] : [])].map(h => (
+                  <th key={h} style={{ textAlign: "left", padding: "10px 12px", fontSize: 11, fontWeight: 600, color: COLORS.textMuted, textTransform: "uppercase", letterSpacing: 0.5 }}>{h}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {visibleLoans.map(l => {
+                const st = loanStats[l.id] || {};
+                const flags = complianceOn && l.isOfficerLoan ? checkCompliance(l, loans, loanStats) : [];
+                const worst = flags.some(f => f.severity === "critical") ? "critical" : flags.some(f => f.severity === "warning") ? "warning" : "compliant";
+                return (
+                  <tr key={l.id} onClick={() => openLoan(l.id)} style={{ borderBottom: `1px solid ${COLORS.borderLight}`, cursor: "pointer" }}
+                    onMouseEnter={e => e.currentTarget.style.background = COLORS.borderLight}
+                    onMouseLeave={e => e.currentTarget.style.background = "transparent"}>
+                    <td style={{ padding: "14px 12px", fontWeight: 600, fontSize: 14 }}>{l.propertyAddress || l.entityName || "—"}</td>
+                    <td style={{ padding: "14px 12px", fontSize: 13, color: COLORS.textMuted }}>{l.borrowerName}</td>
+                    <td style={{ padding: "14px 12px", fontSize: 13, fontVariantNumeric: "tabular-nums" }}>{fmt(l.originalPrincipal)}</td>
+                    <td style={{ padding: "14px 12px", fontSize: 14, fontWeight: 600, fontVariantNumeric: "tabular-nums" }}>{fmt(lb(l))}</td>
+                    <td style={{ padding: "14px 12px", fontSize: 13 }}>{fmtPct(l.interestRate)}</td>
+                    <td style={{ padding: "14px 12px", fontSize: 13 }}>{l.termMonths ? `${l.termMonths}mo` : "Demand"}</td>
+                    <td style={{ padding: "14px 12px" }}><Badge status={st.liveStatus || l.status} /></td>
+                    {complianceOn && <td style={{ padding: "14px 12px" }}>{l.isOfficerLoan ? <Badge status={worst} /> : <span style={{ fontSize: 12, color: COLORS.textLight }}>—</span>}</td>}
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+
+  const renderBorrowers = () => {
+    const grouped = {};
+    visibleLoans.forEach(l => {
+      if (!grouped[l.borrowerName]) grouped[l.borrowerName] = { loans: [], totalBalance: 0 };
+      grouped[l.borrowerName].loans.push(l);
+      grouped[l.borrowerName].totalBalance += lb(l);
+    });
+    return (
+      <div style={{ background: COLORS.white, borderRadius: 12, border: `1px solid ${COLORS.border}`, padding: 24 }}>
+        <SectionHeader title="Borrowers" icon="👤" />
+        {Object.entries(grouped).map(([name, data]) => (
+          <div key={name} style={{ borderBottom: `1px solid ${COLORS.borderLight}`, padding: "16px 0" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+              <div>
+                <div style={{ fontWeight: 700, fontSize: 15, color: COLORS.text }}>{name}</div>
+                <div style={{ fontSize: 12, color: COLORS.textMuted }}>{data.loans.length} loan{data.loans.length > 1 ? "s" : ""}</div>
+              </div>
+              <div style={{ textAlign: "right" }}>
+                <div style={{ fontWeight: 700, fontSize: 15 }}>{fmt(data.totalBalance)}</div>
+                <div style={{ fontSize: 12, color: COLORS.textMuted }}>total exposure</div>
+              </div>
+            </div>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              {data.loans.map(l => (
+                <div key={l.id} onClick={() => openLoan(l.id)} style={{
+                  padding: "8px 14px", borderRadius: 8, background: COLORS.borderLight, cursor: "pointer",
+                  border: `1px solid ${COLORS.border}`, fontSize: 12, transition: "all 0.15s",
+                }}
+                  onMouseEnter={e => e.currentTarget.style.borderColor = COLORS.blue}
+                  onMouseLeave={e => e.currentTarget.style.borderColor = COLORS.border}>
+                  <div style={{ fontWeight: 600 }}>{l.loanType} · {fmtPct(l.interestRate)}</div>
+                  <div style={{ color: COLORS.textMuted }}>{fmt(lb(l))} · <Badge status={loanStats[l.id]?.liveStatus || l.status} /></div>
+                </div>
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
+    );
+  };
+
+  const renderNewLoan = () => {
+    if (!newLoanForm) return null;
+    const f = newLoanForm;
+    const upd = (k, v) => setNewLoanForm({ ...f, [k]: v });
+    const isDemand = f.isOfficerLoan && f.termType === "demand";
+    const canCalc = f.principal && f.rate && (f.term || isDemand);
+    const pmt = canCalc && !isDemand ? calcPayment(parseFloat(f.principal), parseFloat(f.rate), parseInt(f.term), f.interestOnly) : 0;
+    const demandMonthlyInterest = isDemand && f.principal && f.rate ? parseFloat(f.principal) * (parseFloat(f.rate) / 100 / 12) : 0;
+    const totalCost = isDemand ? 0 : pmt * parseInt(f.term || 0);
+    const totalInterest = isDemand ? 0 : totalCost - parseFloat(f.principal || 0);
+    
+    const fieldStyle = { width: "100%", padding: "10px 14px", borderRadius: 8, border: `1px solid ${COLORS.border}`, fontSize: 14, boxSizing: "border-box", outline: "none", background: COLORS.white };
+    const labelStyle = { fontSize: 12, fontWeight: 600, color: COLORS.textMuted, marginBottom: 4, display: "block" };
+
+    // Inline validation (only when officer loan + compliance ON)
+    const isOfficer = !!f.isOfficerLoan;
+    const rate = parseFloat(f.rate) || 0;
+    const termMonths = f.termType === "demand" ? 6 : parseInt(f.term) || 36;
+    const valAFR = isOfficer ? (f.termType === "demand" ? { rate: getAFRForDate(f.originationDate).short, label: "Short-term" } : getApplicableAFR(termMonths, getAFRForDate(f.originationDate))) : null;
+    const rateBelowAFR = isOfficer && f.rate && rate < (valAFR?.rate || 0);
+    const ratePassAFR = isOfficer && f.rate && rate >= (valAFR?.rate || 0);
+    const missingNote = isOfficer && !f.docPromissory;
+    const missingBoard = isOfficer && !f.docBoard;
+
+    const fieldErr = (base) => ({ ...base, borderColor: COLORS.red, boxShadow: `0 0 0 2px ${COLORS.redBorder}` });
+    const fieldWarn = (base) => ({ ...base, borderColor: COLORS.amber, boxShadow: `0 0 0 2px ${COLORS.amberBorder}` });
+    const fieldPass = (base) => ({ ...base, borderColor: COLORS.green, boxShadow: `0 0 0 2px ${COLORS.greenBorder}` });
+    const hintStyle = (color) => ({ fontSize: 11, fontWeight: 600, marginTop: 4, color });
+
+    return (
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 360px", gap: 24 }}>
+        <div style={{ background: COLORS.white, borderRadius: 12, border: `1px solid ${COLORS.border}`, padding: 24 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 24 }}>
+            <Btn variant="ghost" onClick={() => { setNewLoanForm(null); setView("loans"); }} size="sm">← Cancel</Btn>
+            <h2 style={{ fontSize: 18, fontWeight: 700, margin: 0 }}>New Loan</h2>
+          </div>
+
+          {/* Officer Loan Toggle — always available */}
+          <div style={{
+            marginBottom: 20, padding: 16, borderRadius: 10,
+            border: `1px solid ${f.isOfficerLoan ? COLORS.blueBorder : COLORS.border}`,
+            background: f.isOfficerLoan ? COLORS.blueBg : "transparent",
+          }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: f.isOfficerLoan ? 16 : 0 }}>
+              <input type="checkbox" id="officer" checked={!!f.isOfficerLoan} onChange={e => upd("isOfficerLoan", e.target.checked)} />
+              <label htmlFor="officer" style={{ fontSize: 14, fontWeight: 600, cursor: "pointer", color: COLORS.navy }}>
+                🛡️ Officer / Shareholder Loan
+              </label>
+              <span style={{ fontSize: 11, color: COLORS.textMuted }}>Enable compliance monitoring</span>
+            </div>
+            {f.isOfficerLoan && (
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 12 }}>
+                <div><label style={labelStyle}>Entity Type</label>
+                  <select style={fieldStyle} value={f.entityType || "S-Corp"} onChange={e => upd("entityType", e.target.value)}>
+                    {["S-Corp", "C-Corp", "LLC", "Partnership"].map(t => <option key={t}>{t}</option>)}
+                  </select>
+                </div>
+                <div><label style={labelStyle}>Loan Direction</label>
+                  <select style={fieldStyle} value={f.direction || "corp-to-shareholder"} onChange={e => upd("direction", e.target.value)}>
+                    <option value="corp-to-shareholder">Corp → Shareholder</option>
+                    <option value="shareholder-to-corp">Shareholder → Corp</option>
+                  </select>
+                </div>
+                <div><label style={labelStyle}>Term Type</label>
+                  <select style={fieldStyle} value={f.termType || "term"} onChange={e => upd("termType", e.target.value)}>
+                    <option value="term">Term Loan</option>
+                    <option value="demand">Demand Loan</option>
+                  </select>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
+            <div style={{ position: "relative" }}>
+              <label style={labelStyle}>Borrower</label>
+              <input style={fieldStyle} value={f.borrower} 
+                onChange={e => { upd("borrower", e.target.value); setBorrowerDropdown(true); }} 
+                onFocus={() => setBorrowerDropdown(true)}
+                onBlur={() => setTimeout(() => setBorrowerDropdown(false), 200)}
+                placeholder="Search or add new borrower" />
+              {borrowerDropdown && (
+                <div style={{ position: "absolute", top: "100%", left: 0, right: 0, zIndex: 11, background: COLORS.white, border: `1px solid ${COLORS.border}`, borderRadius: 8, marginTop: 4, boxShadow: "0 8px 24px rgba(0,0,0,0.12)", maxHeight: 220, overflow: "auto" }}>
+                  {(() => {
+                    const uniqueNames = [...new Set(loans.map(l => l.borrowerName))];
+                    const filtered = f.borrower 
+                      ? uniqueNames.filter(n => n.toLowerCase().includes(f.borrower.toLowerCase()))
+                      : uniqueNames;
+                    return (
+                      <>
+                        {filtered.map(name => (
+                          <div key={name} onClick={() => { upd("borrower", name); setBorrowerDropdown(false); }}
+                            style={{ padding: "10px 14px", cursor: "pointer", fontSize: 14, display: "flex", justifyContent: "space-between", alignItems: "center", borderBottom: `1px solid ${COLORS.borderLight}` }}
+                            onMouseEnter={e => e.currentTarget.style.background = COLORS.borderLight}
+                            onMouseLeave={e => e.currentTarget.style.background = "transparent"}>
+                            <span style={{ fontWeight: 500 }}>{name}</span>
+                            <span style={{ fontSize: 11, color: COLORS.textMuted }}>{loans.filter(l => l.borrowerName === name).length} loan{loans.filter(l => l.borrowerName === name).length > 1 ? "s" : ""}</span>
+                          </div>
+                        ))}
+                        {f.borrower && !uniqueNames.some(n => n.toLowerCase() === f.borrower.toLowerCase()) && (
+                          <div onClick={() => setBorrowerDropdown(false)}
+                            style={{ padding: "10px 14px", cursor: "pointer", fontSize: 14, color: COLORS.blue, fontWeight: 600 }}
+                            onMouseEnter={e => e.currentTarget.style.background = COLORS.blueBg}
+                            onMouseLeave={e => e.currentTarget.style.background = "transparent"}>
+                            + Create new borrower "{f.borrower}"
+                          </div>
+                        )}
+                        {!f.borrower && (
+                          <div style={{ padding: "10px 14px", fontSize: 12, color: COLORS.textMuted }}>
+                            Type to search or enter a new name
+                          </div>
+                        )}
+                      </>
+                    );
+                  })()}
+                </div>
+              )}
+            </div>
+            <div style={{ position: "relative" }}>
+              <label style={labelStyle}>Lender</label>
+              <input style={fieldStyle} value={f.lender} 
+                onChange={e => { upd("lender", e.target.value); setLenderDropdown(true); }} 
+                onFocus={() => setLenderDropdown(true)}
+                onBlur={() => setTimeout(() => setLenderDropdown(false), 200)}
+                placeholder="Search or add new lender" />
+              {lenderDropdown && (
+                <div style={{ position: "absolute", top: "100%", left: 0, right: 0, zIndex: 10, background: COLORS.white, border: `1px solid ${COLORS.border}`, borderRadius: 8, marginTop: 4, boxShadow: "0 8px 24px rgba(0,0,0,0.12)", maxHeight: 220, overflow: "auto" }}>
+                  {(() => {
+                    const uniqueLenders = [...new Set(loans.map(l => l.lenderName).filter(Boolean))];
+                    const filtered = f.lender 
+                      ? uniqueLenders.filter(n => n.toLowerCase().includes(f.lender.toLowerCase()))
+                      : uniqueLenders;
+                    return (
+                      <>
+                        {filtered.map(name => (
+                          <div key={name} onClick={() => { upd("lender", name); setLenderDropdown(false); }}
+                            style={{ padding: "10px 14px", cursor: "pointer", fontSize: 14, display: "flex", justifyContent: "space-between", alignItems: "center", borderBottom: `1px solid ${COLORS.borderLight}` }}
+                            onMouseEnter={e => e.currentTarget.style.background = COLORS.borderLight}
+                            onMouseLeave={e => e.currentTarget.style.background = "transparent"}>
+                            <span style={{ fontWeight: 500 }}>{name}</span>
+                            <span style={{ fontSize: 11, color: COLORS.textMuted }}>{loans.filter(l => l.lenderName === name).length} loan{loans.filter(l => l.lenderName === name).length > 1 ? "s" : ""}</span>
+                          </div>
+                        ))}
+                        {f.lender && !uniqueLenders.some(n => n.toLowerCase() === f.lender.toLowerCase()) && (
+                          <div onClick={() => setLenderDropdown(false)}
+                            style={{ padding: "10px 14px", cursor: "pointer", fontSize: 14, color: COLORS.blue, fontWeight: 600 }}
+                            onMouseEnter={e => e.currentTarget.style.background = COLORS.blueBg}
+                            onMouseLeave={e => e.currentTarget.style.background = "transparent"}>
+                            + Add new lender "{f.lender}"
+                          </div>
+                        )}
+                        {!f.lender && (
+                          <div style={{ padding: "10px 14px", fontSize: 12, color: COLORS.textMuted }}>
+                            Type to search or enter a new lender
+                          </div>
+                        )}
+                      </>
+                    );
+                  })()}
+                </div>
+              )}
+            </div>
+            <div><label style={labelStyle}>Property Address</label><input style={fieldStyle} value={f.address} onChange={e => upd("address", e.target.value)} placeholder="123 Main St, City, ST" /></div>
+            <div><label style={labelStyle}>Loan Type</label>
+              <select style={fieldStyle} value={f.loanType} onChange={e => upd("loanType", e.target.value)}>
+                {["Purchase", "Refinance", "Bridge", "Construction", "Other"].map(t => <option key={t}>{t}</option>)}
+              </select>
+            </div>
+            <div><label style={labelStyle}>Payment Frequency</label>
+              <select style={fieldStyle} value={f.frequency} onChange={e => upd("frequency", e.target.value)}>
+                {["Monthly", "Quarterly"].map(t => <option key={t}>{t}</option>)}
+              </select>
+            </div>
+            <div><label style={labelStyle}>Principal Amount ($)</label><input type="text" inputMode="decimal" style={fieldStyle} value={f.principal ? Number(f.principal).toLocaleString("en-US") : ""} onChange={e => { const v = e.target.value.replace(/,/g, ""); if (v === "" || /^\d*\.?\d{0,2}$/.test(v)) upd("principal", v); }} onBlur={() => { if (f.principal) upd("principal", parseFloat(f.principal).toFixed(2)); }} placeholder="250,000.00" /></div>
+            <div>
+              <label style={labelStyle}>Interest Rate (%)</label>
+              <input type="text" inputMode="decimal" style={rateBelowAFR ? fieldErr(fieldStyle) : ratePassAFR ? fieldPass(fieldStyle) : fieldStyle} value={f.rate} onChange={e => { const v = e.target.value; if (v === "" || /^\d*\.?\d{0,2}$/.test(v)) upd("rate", v); }} onBlur={() => { if (f.rate) upd("rate", parseFloat(f.rate).toFixed(2)); }} placeholder="8.50" />
+              {rateBelowAFR && <div style={hintStyle(COLORS.red)}>Min. rate: {fmtPct(valAFR.rate)} ({isOfficer && f.termType === "demand" ? "demand loans use Short-term" : valAFR.label + " AFR"})</div>}
+              {ratePassAFR && <div style={hintStyle(COLORS.green)}>✓ Meets {valAFR.label} AFR{isOfficer && f.termType === "demand" ? " (resets semiannually)" : ""}</div>}
+            </div>
+            <div>
+              <label style={labelStyle}>Term (months)</label>
+              {isOfficer && f.termType === "demand" ? (
+                <div style={{ ...fieldStyle, background: COLORS.borderLight, color: COLORS.textMuted, cursor: "not-allowed" }}>N/A — demand loan</div>
+              ) : (
+                <>
+                  <input type="text" inputMode="numeric" style={fieldStyle} value={f.term} onChange={e => { const v = e.target.value; if (v === "" || /^\d+$/.test(v)) upd("term", v); }} placeholder="36" />
+                  {isOfficer && f.term && <div style={hintStyle(COLORS.textMuted)}>{parseInt(f.term) <= 36 ? "Short-term" : parseInt(f.term) <= 108 ? "Mid-term" : "Long-term"} AFR applies</div>}
+                </>
+              )}
+            </div>
+            <div><label style={labelStyle}>Origination Date</label><input type="date" style={fieldStyle} value={f.originationDate} onChange={e => upd("originationDate", e.target.value)} /></div>
+            <div style={{ gridColumn: "1 / -1", display: "flex", alignItems: "center", gap: 10 }}>
+              <input type="checkbox" id="io" checked={f.interestOnly} onChange={e => upd("interestOnly", e.target.checked)} />
+              <label htmlFor="io" style={{ fontSize: 14, fontWeight: 500, cursor: "pointer" }}>Interest-only (balloon at maturity)</label>
+            </div>
+          </div>
+          <div style={{ marginTop: 24, display: "flex", gap: 12 }}>
+            <Btn variant="primary" size="lg" disabled={!f.lender || !f.borrower || !canCalc} onClick={() => createLoan(f)}>Create Loan</Btn>
+            <Btn variant="secondary" size="lg" onClick={() => { setNewLoanForm(null); setView("loans"); }}>Cancel</Btn>
+          </div>
+        </div>
+
+        {/* Right panel — economics preview */}
+        <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+          <div style={{ background: COLORS.white, borderRadius: 12, border: `1px solid ${COLORS.border}`, padding: 20 }}>
+            <h3 style={{ fontSize: 14, fontWeight: 700, margin: "0 0 16px 0", color: COLORS.text }}>Loan Economics</h3>
+            {canCalc ? (
+              isDemand ? (
+                <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between" }}><span style={{ fontSize: 13, color: COLORS.textMuted }}>Monthly Interest</span><span style={{ fontSize: 16, fontWeight: 700, color: COLORS.navy }}>{fmt(demandMonthlyInterest)}</span></div>
+                  <div style={{ display: "flex", justifyContent: "space-between" }}><span style={{ fontSize: 13, color: COLORS.textMuted }}>Annual Interest</span><span style={{ fontSize: 14, fontWeight: 600 }}>{fmt(demandMonthlyInterest * 12)}</span></div>
+                  <div style={{ display: "flex", justifyContent: "space-between" }}><span style={{ fontSize: 13, color: COLORS.textMuted }}>Principal</span><span style={{ fontSize: 14, fontWeight: 600 }}>{fmt(parseFloat(f.principal))}</span></div>
+                  <div style={{ height: 1, background: COLORS.border }} />
+                  <div style={{ display: "flex", justifyContent: "space-between" }}><span style={{ fontSize: 13, color: COLORS.textMuted }}>Maturity</span><span style={{ fontSize: 13, fontWeight: 600, color: COLORS.textMuted }}>On demand</span></div>
+                </div>
+              ) : (
+                <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between" }}><span style={{ fontSize: 13, color: COLORS.textMuted }}>Monthly Payment</span><span style={{ fontSize: 16, fontWeight: 700, color: COLORS.navy }}>{fmt(pmt)}</span></div>
+                  <div style={{ display: "flex", justifyContent: "space-between" }}><span style={{ fontSize: 13, color: COLORS.textMuted }}>Total Interest</span><span style={{ fontSize: 14, fontWeight: 600 }}>{fmt(Math.max(0, totalInterest))}</span></div>
+                  <div style={{ display: "flex", justifyContent: "space-between" }}><span style={{ fontSize: 13, color: COLORS.textMuted }}>Total Cost</span><span style={{ fontSize: 14, fontWeight: 600 }}>{fmt(totalCost)}</span></div>
+                  <div style={{ display: "flex", justifyContent: "space-between" }}><span style={{ fontSize: 13, color: COLORS.textMuted }}>Maturity</span><span style={{ fontSize: 14, fontWeight: 500 }}>{fmtDate(addMonths(f.originationDate, parseInt(f.term)))}</span></div>
+                  <div style={{ height: 1, background: COLORS.border }} />
+                  <div style={{ display: "flex", justifyContent: "space-between" }}><span style={{ fontSize: 13, color: COLORS.textMuted }}>Interest/Principal</span><span style={{ fontSize: 13, fontWeight: 600 }}>{totalInterest > 0 ? ((totalInterest / parseFloat(f.principal)) * 100).toFixed(1) + "%" : "0%"}</span></div>
+                </div>
+              )
+            ) : (
+              <div style={{ fontSize: 13, color: COLORS.textMuted, padding: 20, textAlign: "center" }}>{isDemand ? "Enter principal and rate to see calculations" : "Enter principal, rate, and term to see calculations"}</div>
+            )}
+          </div>
+
+          {/* Live Compliance Warnings */}
+          {f.isOfficerLoan && (() => {
+            const warnings = [];
+            const rate = parseFloat(f.rate) || 0;
+            const isDemandLoan = f.termType === "demand";
+            const termMonths = isDemandLoan ? 6 : parseInt(f.term) || 36;
+            const afr = getAFRForDate(f.originationDate);
+            const applicable = isDemandLoan 
+              ? { rate: afr.short, label: "Short-term" }
+              : getApplicableAFR(termMonths, afr);
+
+            // AFR check — different messaging for demand vs term
+            if (f.rate && rate < applicable.rate) {
+              const principal = parseFloat(f.principal) || 0;
+              const imputed = principal * ((applicable.rate - rate) / 100);
+              const classification = f.direction === "corp-to-shareholder"
+                ? "constructive dividend — taxed as dividend income to shareholder"
+                : "deemed capital contribution — increases shareholder's basis in corp";
+              warnings.push({
+                severity: rate === 0 ? "critical" : "warning",
+                title: rate === 0 ? "Zero Interest Rate" : "Below AFR",
+                detail: isDemandLoan
+                  ? `Rate ${fmtPct(rate)} is below the Short-term AFR of ${fmtPct(applicable.rate)}. Demand loans always use short-term AFR.${principal > 0 ? ` Annual imputed interest: ${fmt(imputed)}, classified as ${classification} (IRC §7872).` : ` Min rate: ${fmtPct(applicable.rate)}`}`
+                  : `Rate ${fmtPct(rate)} is below the ${applicable.label} AFR of ${fmtPct(applicable.rate)}.${principal > 0 ? ` Estimated annual imputed interest: ${fmt(imputed)}, classified as ${classification} (IRC §7872).` : " Increase rate to at least " + fmtPct(applicable.rate) + "."}`,
+              });
+            }
+            if (f.rate && rate >= applicable.rate) {
+              const margin = rate - applicable.rate;
+              warnings.push({
+                severity: "pass",
+                title: "AFR Rate",
+                detail: isDemandLoan
+                  ? `${fmtPct(rate)} meets Short-term AFR of ${fmtPct(applicable.rate)} (demand loans always use short-term). ${fmtPct(margin)} margin.`
+                  : `${fmtPct(rate)} meets the ${applicable.label} AFR of ${fmtPct(applicable.rate)}`,
+              });
+            }
+
+            // Demand loan semiannual re-test warning
+            if (isDemandLoan) {
+              const nextReset = new Date(f.originationDate + "T12:00:00");
+              const now = new Date(today + "T12:00:00");
+              // Find next Jan 1 or Jul 1
+              let resetDate = new Date(now.getFullYear(), now.getMonth() < 6 ? 6 : 0, 1);
+              if (resetDate <= now) resetDate = new Date(now.getFullYear() + (now.getMonth() >= 6 ? 1 : 0), now.getMonth() < 6 ? 6 : 0, 1);
+              const resetStr = resetDate.toISOString().split("T")[0];
+              const margin = rate - applicable.rate;
+
+              warnings.push({
+                severity: "caution",
+                title: "Semiannual AFR Re-test",
+                detail: `Demand loans are re-tested against the short-term AFR every Jan 1 and Jul 1 (IRC §7872(a)(2)). Next reset: ${fmtDate(resetStr)}.${margin > 0 ? ` Current margin: ${fmtPct(margin)} above AFR.` : ""}`,
+              });
+
+              // No fixed schedule Fin Hay note
+              warnings.push({
+                severity: "caution",
+                title: "No Fixed Repayment Schedule",
+                detail: "Demand loans have no fixed repayment schedule, which weakens debt characterization under the Fin Hay test. Document a repayment expectation (e.g., quarterly interest payments) to strengthen the loan's position.",
+              });
+            }
+
+            // Documentation checks
+            if (!f.docPromissory) {
+              warnings.push({ severity: "critical", title: "No Promissory Note", detail: "Required for bona fide debt. Strongest single Fin Hay factor.", toggleKey: "docPromissory" });
+            } else {
+              warnings.push({ severity: "pass", title: "Promissory Note", detail: "On file", toggleKey: "docPromissory" });
+            }
+            if (!f.docBoard) {
+              warnings.push({ severity: "caution", title: "No Board Resolution", detail: "Recommended — corporate formalities support arm's length characterization.", toggleKey: "docBoard" });
+            } else {
+              warnings.push({ severity: "pass", title: "Board Resolution", detail: "On file", toggleKey: "docBoard" });
+            }
+
+            // Aggregate threshold — only relevant when rate is below AFR
+            const borrowerLoans = loans.filter(l => l.isOfficerLoan && l.borrowerName === f.borrower);
+            const existingBalance = borrowerLoans.reduce((s, l) => s + lb(l), 0);
+            const newBalance = parseFloat(f.principal) || 0;
+            const aggBalance = existingBalance + newBalance;
+            if (rateBelowAFR && aggBalance > 10000) {
+              warnings.push({ severity: "warning", title: `${fmt(aggBalance)} Aggregate Balance`, detail: `Exceeds $10K de minimis. Full imputed interest applies under §7872(d)(1)(E). Increase rate to at least ${fmtPct(valAFR.rate)} to eliminate exposure.` });
+            } else if (rateBelowAFR && aggBalance <= 10000 && newBalance > 0) {
+              warnings.push({ severity: "pass", title: "De Minimis Exemption", detail: `${fmt(aggBalance)} aggregate — under $10K. Imputed interest may not apply if borrower's net investment income ≤ $1,000.` });
+            }
+
+            const passCount = warnings.filter(w => w.severity === "pass").length;
+            const issueCount = warnings.filter(w => w.severity === "critical" || w.severity === "warning").length;
+            const cautionCount = warnings.filter(w => w.severity === "caution").length;
+
+            const sevBg = (s) => s === "pass" ? COLORS.greenBg : s === "critical" ? COLORS.redBg : s === "warning" ? COLORS.amberBg : s === "caution" ? COLORS.yellowBg : COLORS.blueBg;
+            const sevBorder = (s) => s === "pass" ? COLORS.greenBorder : s === "critical" ? COLORS.redBorder : s === "warning" ? COLORS.amberBorder : s === "caution" ? COLORS.yellowBorder : COLORS.blueBorder;
+            const sevColor = (s) => s === "pass" ? COLORS.green : s === "critical" ? COLORS.red : s === "warning" ? COLORS.amber : s === "caution" ? COLORS.yellow : COLORS.blue;
+            const sevIcon = (s) => s === "pass" ? "✓" : s === "critical" ? "✗" : s === "warning" ? "⚠" : s === "caution" ? "◆" : "ℹ";
+
+            return (
+              <div style={{ background: COLORS.white, borderRadius: 12, border: `1px solid ${issueCount > 0 ? COLORS.amberBorder : COLORS.greenBorder}`, padding: 20 }}>
+                <h3 style={{ fontSize: 14, fontWeight: 700, margin: "0 0 4px 0", color: COLORS.text }}>🛡️ Compliance Check</h3>
+                <div style={{ fontSize: 12, color: COLORS.textMuted, marginBottom: 14 }}>Live validation as you build the loan</div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  {warnings.map((w, i) => (
+                    <div key={i} 
+                      onClick={w.toggleKey ? () => upd(w.toggleKey, !f[w.toggleKey]) : undefined}
+                      style={{
+                        padding: "10px 12px", borderRadius: 8, fontSize: 12, lineHeight: 1.5,
+                        background: sevBg(w.severity),
+                        border: `1px solid ${sevBorder(w.severity)}`,
+                        cursor: w.toggleKey ? "pointer" : "default",
+                        transition: "all 0.15s",
+                      }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                        <div style={{ fontWeight: 700, fontSize: 12, marginBottom: 2, color: sevColor(w.severity) }}>
+                          {sevIcon(w.severity)} {w.title}
+                        </div>
+                        {w.toggleKey && (
+                          <div style={{ fontSize: 10, fontWeight: 600, color: sevColor(w.severity), padding: "2px 8px", borderRadius: 4, background: w.severity === "pass" ? COLORS.greenBorder + "40" : "rgba(255,255,255,0.5)" }}>
+                            {w.severity === "pass" ? "On file ✓" : "+ Add"}
+                          </div>
+                        )}
+                      </div>
+                      <div style={{ color: COLORS.text }}>{w.detail}</div>
+                    </div>
+                  ))}
+                </div>
+                {issueCount > 0 && (
+                  <div style={{ marginTop: 12, padding: 10, borderRadius: 8, background: COLORS.amberBg, border: `1px solid ${COLORS.amberBorder}`, fontSize: 11, color: COLORS.amber, fontWeight: 600, textAlign: "center" }}>
+                    {issueCount} issue{issueCount > 1 ? "s" : ""} to resolve · {passCount} check{passCount > 1 ? "s" : ""} passing
+                  </div>
+                )}
+                {issueCount === 0 && (
+                  <div style={{ marginTop: 12, padding: 10, borderRadius: 8, background: COLORS.greenBg, border: `1px solid ${COLORS.greenBorder}`, fontSize: 11, color: COLORS.green, fontWeight: 600, textAlign: "center" }}>
+                    ✓ All compliance checks passing
+                  </div>
+                )}
+                {cautionCount > 0 && (
+                  <div style={{ marginTop: 8, padding: 10, borderRadius: 8, background: COLORS.yellowBg, border: `1px solid ${COLORS.yellowBorder}`, fontSize: 11, color: COLORS.yellow, fontWeight: 600, textAlign: "center" }}>
+                    ◆ {cautionCount} item{cautionCount > 1 ? "s" : ""} to monitor — not fixable, but important to track
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+        </div>
+      </div>
+    );
+  };
+
+  const renderComplianceMatrix = () => {
+    const officerLoans = loans.filter(l => l.isOfficerLoan);
+    const rules = ["AFR Rate", "Promissory Note", "Board Resolution", "Collateral", "Payment History", "$10K Aggregate", "Ability to Repay"];
+    const grouped = {};
+    officerLoans.forEach(l => {
+      const key = l.entityName || l.borrowerName;
+      if (!grouped[key]) grouped[key] = [];
+      grouped[key].push(l);
+    });
+
+    const checkRule = (loan, rule) => {
+      const afr = loan.termType === "demand" ? getCurrentAFR() : getAFRForDate(loan.originationDate);
+      const applicable = loan.termType === "demand" ? { rate: afr.short } : getApplicableAFR(loan.termMonths || 60, afr);
+      const doc = loan.documentation || {};
+      const aggBal = officerLoans.filter(l => l.borrowerName === loan.borrowerName).reduce((s, l) => s + lb(l), 0);
+      switch (rule) {
+        case "AFR Rate": return loan.interestRate >= applicable.rate;
+        case "Promissory Note": return !!doc.promissoryNote;
+        case "Board Resolution": return !!doc.boardResolution;
+        case "Collateral": return !!doc.collateral;
+        case "Payment History": return !!doc.actualPayments;
+        case "$10K Aggregate": return loan.interestRate >= applicable.rate || aggBal <= 10000;
+        case "Ability to Repay": return !!doc.abilityToRepay;
+        default: return true;
+      }
+    };
+
+    return (
+      <div style={{ background: COLORS.white, borderRadius: 12, border: `1px solid ${COLORS.border}`, padding: 24 }}>
+        <SectionHeader title="Compliance Matrix" icon="🛡️" />
+        <div style={{ overflowX: "auto" }}>
+          <table style={{ width: "100%", borderCollapse: "collapse" }}>
+            <thead>
+              <tr style={{ borderBottom: `2px solid ${COLORS.border}` }}>
+                <th style={{ textAlign: "left", padding: "10px 12px", fontSize: 11, fontWeight: 600, color: COLORS.textMuted, minWidth: 200 }}>ENTITY / LOAN</th>
+                {rules.map(r => <th key={r} onClick={() => setMatrixSelection({ rule: r, headerOnly: true })} style={{ textAlign: "center", padding: "10px 8px", fontSize: 10, fontWeight: 600, color: COLORS.textMuted, textTransform: "uppercase", cursor: "pointer", transition: "color 0.15s" }}
+                  onMouseEnter={e => e.currentTarget.style.color = COLORS.blue}
+                  onMouseLeave={e => e.currentTarget.style.color = COLORS.textMuted}>{r}</th>)}
+              </tr>
+            </thead>
+            <tbody>
+              {Object.entries(grouped).map(([entity, entityLoans]) => {
+                const entityPassCount = entityLoans.filter(l => rules.every(r => checkRule(l, r))).length;
+                return [
+                  <tr key={entity} style={{ background: COLORS.borderLight, borderBottom: `1px solid ${COLORS.border}` }}>
+                    <td colSpan={rules.length + 1} style={{ padding: "10px 12px", fontWeight: 700, fontSize: 13, color: COLORS.text }}>
+                      {entity}
+                      <span style={{ fontWeight: 500, fontSize: 11, color: COLORS.textMuted, marginLeft: 10 }}>
+                        {entityPassCount}/{entityLoans.length} loans compliant
+                      </span>
+                    </td>
+                  </tr>,
+                  ...entityLoans.map(l => {
+                    const failCount = rules.filter(r => !checkRule(l, r)).length;
+                    const rowBg = failCount === 0 ? "transparent" : failCount <= 2 ? COLORS.amberBg : COLORS.redBg;
+                    const rowBorder = failCount === 0 ? COLORS.borderLight : failCount <= 2 ? COLORS.amberBorder : COLORS.redBorder;
+                    return (
+                      <tr key={l.id} style={{ borderBottom: `1px solid ${rowBorder}`, background: rowBg }}
+                        onMouseEnter={e => { if (failCount === 0) e.currentTarget.style.background = COLORS.borderLight; }}
+                        onMouseLeave={e => { e.currentTarget.style.background = rowBg; }}>
+                        <td onClick={() => openLoan(l.id)} style={{ padding: "8px 12px 8px 28px", fontSize: 12, color: COLORS.text, cursor: "pointer" }}>
+                          <span style={{ fontWeight: 600 }}>↳ {l.borrowerName}</span>
+                          <span style={{ color: COLORS.textMuted }}> · {fmtPct(l.interestRate)} · {fmt(lb(l))}</span>
+                          {failCount === 0 && <span style={{ marginLeft: 8, fontSize: 10, color: COLORS.green, fontWeight: 600 }}>✓ Compliant</span>}
+                          {failCount > 0 && <span style={{ marginLeft: 8, fontSize: 10, color: failCount <= 2 ? COLORS.amber : COLORS.red, fontWeight: 600 }}>{failCount} issue{failCount > 1 ? "s" : ""}</span>}
+                        </td>
+                        {rules.map(r => {
+                          const pass = checkRule(l, r);
+                          return (
+                            <td key={r} style={{ textAlign: "center", padding: "8px", cursor: "pointer" }}
+                              onClick={() => setMatrixSelection({ loan: l, rule: r, pass })}>
+                              <span style={{ fontSize: 14, fontWeight: 700, color: pass ? COLORS.green : COLORS.red }}>{pass ? "✓" : "✗"}</span>
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    );
+                  })
+                ];
+              })}
+            </tbody>
+          </table>
+        </div>
+
+        {matrixSelection && (() => {
+          const isHeader = matrixSelection.headerOnly;
+          const isPass = matrixSelection.pass;
+          const bgColor = isHeader ? COLORS.blueBg : isPass ? COLORS.greenBg : COLORS.redBg;
+          const borderColor = isHeader ? COLORS.blueBorder : isPass ? COLORS.greenBorder : COLORS.redBorder;
+
+          const ruleExplanations = {
+            "AFR Rate": { title: "AFR Rate — IRC §7872", desc: "Related-party loans must charge interest at or above the Applicable Federal Rate published monthly by the IRS. Short-term (≤3yr), mid-term (3–9yr), long-term (>9yr). Below-AFR loans trigger imputed interest, classified as constructive dividends or deemed capital contributions depending on direction." },
+            "Promissory Note": { title: "Promissory Note — Fin Hay Factor #1", desc: "An executed promissory note is the single most important indicator of bona fide debt under Fin Hay Co. v. Commissioner. It should specify principal, interest rate, maturity date, and repayment schedule." },
+            "Board Resolution": { title: "Board Resolution — Fin Hay Factor #9", desc: "A formal board resolution authorizing the loan demonstrates that corporate formalities were observed and the transaction was conducted at arm's length. Include it in the corporate minute book." },
+            "Collateral": { title: "Collateral — Fin Hay Factor #6", desc: "Collateral or a security interest pledged against the loan strengthens debt characterization. Courts look at whether the security interest is meaningful relative to the loan balance." },
+            "Payment History": { title: "Payment History — Fin Hay Factor #5", desc: "Actual payments made per the loan schedule are critical evidence of bona fide debt intent. Courts heavily weight repayment behavior — missed or irregular payments suggest the advance was not a real loan." },
+            "$10K Aggregate": { title: "$10K De Minimis — IRC §7872(d)(1)(E)", desc: "If aggregate loans to a single borrower are $10K or less AND the borrower's net investment income is $1,000 or less, imputed interest rules may not apply. Above $10K, all imputed interest rules apply in full." },
+            "Ability to Repay": { title: "Ability to Repay — Fin Hay Factor #7", desc: "Courts consider whether the borrower had the financial capacity to service the debt. Document the borrower's income sources and debt-to-income ratio to support debt characterization." },
+          };
+
+          const passExplanations = {
+            "AFR Rate": (l) => `Rate ${fmtPct(l.interestRate)} meets or exceeds the applicable AFR. No imputed interest required.`,
+            "Promissory Note": () => "Executed promissory note is on file. This is the strongest single factor supporting bona fide debt characterization.",
+            "Board Resolution": () => "Board resolution authorizing this loan is on file. Corporate formalities are documented.",
+            "Collateral": () => "Collateral or security interest is pledged against this loan.",
+            "Payment History": () => "Payment history shows payments being made per schedule.",
+            "$10K Aggregate": (l) => `Rate meets AFR or aggregate balance is within the $10K de minimis threshold.`,
+            "Ability to Repay": () => "Borrower's ability to repay has been assessed and documented.",
+          };
+
+          const failExplanations = {
+            "AFR Rate": (l) => `Loan rate ${fmtPct(l.interestRate)} is below the applicable AFR. Under IRC §7872, the difference creates imputed interest. Remediation: Increase the stated rate to at least the applicable AFR, or document the imputed interest on both parties' tax returns.`,
+            "Promissory Note": () => "No executed promissory note on file. This is the single strongest factor supporting recharacterization. Remediation: Execute a formal promissory note specifying principal, interest rate, maturity date, and repayment schedule.",
+            "Board Resolution": () => "No board resolution authorizing this loan. Remediation: Pass a board resolution specifying terms and business purpose, and include it in the corporate minute book.",
+            "Collateral": () => "No collateral or security interest pledged. Remediation: Consider securing the loan with personal assets or a pledge agreement.",
+            "Payment History": () => "Payment history shows missed or irregular payments. Remediation: Bring all payments current and establish automatic payment mechanisms.",
+            "$10K Aggregate": () => "Aggregate borrower balance exceeds $10K with a below-AFR rate. Full imputed interest applies under §7872(d)(1)(E). Remediation: Increase rate to at least the applicable AFR.",
+            "Ability to Repay": () => "Borrower's ability to repay has not been documented. Remediation: Document borrower's income sources and debt service capacity.",
+          };
+
+          const rule = ruleExplanations[matrixSelection.rule] || {};
+
+          return (
+            <div style={{ marginTop: 16, padding: 20, borderRadius: 8, background: bgColor, border: `1px solid ${borderColor}` }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "start" }}>
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 4 }}>
+                    {isHeader ? rule.title : `${matrixSelection.rule} — ${matrixSelection.loan.borrowerName}`}
+                  </div>
+                  <div style={{ fontSize: 13, color: COLORS.text, lineHeight: 1.6 }}>
+                    {isHeader && rule.desc}
+                    {!isHeader && isPass && passExplanations[matrixSelection.rule]?.(matrixSelection.loan)}
+                    {!isHeader && !isPass && failExplanations[matrixSelection.rule]?.(matrixSelection.loan)}
+                  </div>
+                </div>
+                <Btn variant="ghost" size="sm" onClick={() => setMatrixSelection(null)}>✕</Btn>
+              </div>
+              {!isHeader && (
+                <div style={{ marginTop: 12 }}>
+                  <Btn size="sm" onClick={() => openLoan(matrixSelection.loan.id)}>View Loan Detail →</Btn>
+                </div>
+              )}
+            </div>
+          );
+        })()}
+      </div>
+    );
+  };
+
+  const renderAFRRates = () => (
+    <div style={{ background: COLORS.white, borderRadius: 12, border: `1px solid ${COLORS.border}`, padding: 24 }}>
+      <SectionHeader title="IRS Applicable Federal Rates" icon="📈" />
+      <div style={{ fontSize: 13, color: COLORS.textMuted, marginBottom: 16, lineHeight: 1.5 }}>
+        AFR rates are published monthly by the IRS under IRC §1274(d). Related-party loans must charge interest at or above the applicable AFR to avoid imputed interest under §7872. Short-term applies to loans ≤3 years, mid-term for 3–9 years, long-term for >9 years.
+      </div>
+      <table style={{ width: "100%", borderCollapse: "collapse" }}>
+        <thead>
+          <tr style={{ borderBottom: `2px solid ${COLORS.border}` }}>
+            {["Period", "Short-term (≤3yr)", "Mid-term (3–9yr)", "Long-term (>9yr)"].map(h => (
+              <th key={h} style={{ textAlign: "left", padding: "10px 16px", fontSize: 12, fontWeight: 600, color: COLORS.textMuted }}>{h}</th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {AFR_MONTHS.map((m, i) => (
+            <tr key={m.key} style={{ borderBottom: `1px solid ${COLORS.borderLight}`, background: i === 0 ? COLORS.blueBg : "transparent" }}>
+              <td style={{ padding: "12px 16px", fontWeight: i === 0 ? 700 : 500, fontSize: 14 }}>{m.period}{i === 0 ? " (current)" : ""}</td>
+              <td style={{ padding: "12px 16px", fontSize: 14, fontVariantNumeric: "tabular-nums" }}>{fmtPct(AFR_RATES[m.key].short)}</td>
+              <td style={{ padding: "12px 16px", fontSize: 14, fontVariantNumeric: "tabular-nums" }}>{fmtPct(AFR_RATES[m.key].mid)}</td>
+              <td style={{ padding: "12px 16px", fontSize: 14, fontVariantNumeric: "tabular-nums" }}>{fmtPct(AFR_RATES[m.key].long)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+
+  const renderSettings = () => (
+    <div style={{ maxWidth: 600 }}>
+      <div style={{ background: COLORS.white, borderRadius: 12, border: `1px solid ${COLORS.border}`, padding: 24, marginBottom: 24 }}>
+        <SectionHeader title="Company Settings" icon="⚙️" />
+        <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+          <div>
+            <label style={{ fontSize: 12, fontWeight: 600, color: COLORS.textMuted, display: "block", marginBottom: 4 }}>Company Name</label>
+            <input style={{ width: "100%", padding: "10px 14px", borderRadius: 8, border: `1px solid ${COLORS.border}`, fontSize: 14, boxSizing: "border-box" }} value={settingsForm.companyName} onChange={e => setSettingsForm({ ...settingsForm, companyName: e.target.value })} />
+          </div>
+          <div>
+            <label style={{ fontSize: 12, fontWeight: 600, color: COLORS.textMuted, display: "block", marginBottom: 4 }}>Email</label>
+            <input style={{ width: "100%", padding: "10px 14px", borderRadius: 8, border: `1px solid ${COLORS.border}`, fontSize: 14, boxSizing: "border-box" }} value={settingsForm.email} onChange={e => setSettingsForm({ ...settingsForm, email: e.target.value })} />
+          </div>
+        </div>
+      </div>
+
+      <div style={{
+        background: COLORS.white, borderRadius: 12, padding: 24,
+        border: `1px solid ${complianceOn ? COLORS.blueBorder : COLORS.border}`,
+      }}>
+        <div>
+          <h3 style={{ fontSize: 16, fontWeight: 700, margin: "0 0 4px 0" }}>🛡️ Officer Loan Compliance Module</h3>
+          <div style={{ fontSize: 13, color: COLORS.textMuted, lineHeight: 1.5 }}>
+            IRC §7872 monitoring, Fin Hay bona fide debt analysis, AFR validation, and compliance matrix. Activates automatically when you create an officer/shareholder loan. +$79/mo
+          </div>
+        </div>
+        {complianceOn ? (
+          <div style={{ marginTop: 12, padding: 12, borderRadius: 8, background: COLORS.greenBg, border: `1px solid ${COLORS.greenBorder}`, fontSize: 13, color: COLORS.green, fontWeight: 600 }}>
+            ✓ Active — {loans.filter(l => l.isOfficerLoan).length} officer loan{loans.filter(l => l.isOfficerLoan).length !== 1 ? "s" : ""} in the system
+          </div>
+        ) : (
+          <div style={{ marginTop: 12, padding: 12, borderRadius: 8, background: COLORS.borderLight, border: `1px solid ${COLORS.border}`, fontSize: 13, color: COLORS.textMuted }}>
+            Inactive — create a loan and check "Officer / Shareholder Loan" to activate
+          </div>
+        )}
+      </div>
+    </div>
+  );
+
+  /* ═══════════════════════════════════════════════════════════
+     MAIN LAYOUT
+     ═══════════════════════════════════════════════════════════ */
+  return (
+    <div style={{ display: "flex", height: "100vh", fontFamily: "'Geist', 'SF Pro Display', -apple-system, system-ui, sans-serif", background: COLORS.bg, color: COLORS.text }}>
+      {/* SIDEBAR */}
+      <div style={{
+        width: sidebarCollapsed ? 60 : 220, background: COLORS.sidebar, transition: "width 0.2s",
+        display: "flex", flexDirection: "column", flexShrink: 0,
+      }}>
+        <div style={{ padding: sidebarCollapsed ? "20px 10px" : "20px 20px", borderBottom: "1px solid rgba(255,255,255,0.08)" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <div style={{ width: 32, height: 32, borderRadius: 8, background: "linear-gradient(135deg, #6366F1, #818CF8)", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 16, flexShrink: 0 }}>⚖️</div>
+            {!sidebarCollapsed && <span style={{ color: "#fff", fontWeight: 700, fontSize: 16, letterSpacing: -0.3 }}>LoanComply</span>}
+          </div>
+        </div>
+        <nav style={{ flex: 1, padding: "12px 8px" }}>
+          {navItems.map(item => (
+            <div key={item.id} onClick={() => { setView(item.id); if (item.id !== "loanDetail") setSelectedLoanId(null); }}
+              style={{
+                display: "flex", alignItems: "center", gap: 12,
+                padding: sidebarCollapsed ? "10px" : "10px 14px", marginBottom: 2,
+                borderRadius: 8, cursor: "pointer", transition: "all 0.15s",
+                background: view === item.id ? COLORS.sidebarActive : "transparent",
+                color: view === item.id ? "#fff" : "rgba(255,255,255,0.65)",
+                justifyContent: sidebarCollapsed ? "center" : "flex-start",
+              }}
+              onMouseEnter={e => { if (view !== item.id) e.currentTarget.style.background = COLORS.sidebarHover; }}
+              onMouseLeave={e => { if (view !== item.id) e.currentTarget.style.background = "transparent"; }}>
+              <span style={{ fontSize: 16 }}>{item.icon}</span>
+              {!sidebarCollapsed && <span style={{ fontSize: 13, fontWeight: 500 }}>{item.label}</span>}
+            </div>
+          ))}
+        </nav>
+        <div style={{ padding: "12px 8px", borderTop: "1px solid rgba(255,255,255,0.08)" }}>
+          <div onClick={() => setSidebarCollapsed(!sidebarCollapsed)} style={{
+            display: "flex", alignItems: "center", justifyContent: sidebarCollapsed ? "center" : "flex-start",
+            gap: 12, padding: "10px 14px", borderRadius: 8, cursor: "pointer", color: "rgba(255,255,255,0.5)", fontSize: 13,
+          }}>
+            <span>{sidebarCollapsed ? "→" : "←"}</span>
+            {!sidebarCollapsed && <span>Collapse</span>}
+          </div>
+        </div>
+      </div>
+
+      {/* MAIN CONTENT */}
+      <div style={{ flex: 1, overflow: "auto", padding: 32 }}>
+        <div style={{ maxWidth: 1100, margin: "0 auto" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 24 }}>
+            <div>
+              <h1 style={{ fontSize: 24, fontWeight: 700, margin: 0, letterSpacing: -0.5 }}>
+                {view === "dashboard" && "Dashboard"}
+                {view === "loans" && "Loans"}
+                {view === "borrowers" && "Borrowers"}
+                {view === "loanDetail" && "Loan Detail"}
+                {view === "newLoan" && "New Loan"}
+                {view === "complianceMatrix" && "Compliance Matrix"}
+                {view === "afrRates" && "AFR Rates"}
+                {view === "settings" && "Settings"}
+                {view === "yearEndPackage" && "Year-End Compliance Package"}
+              </h1>
+              <div style={{ fontSize: 13, color: COLORS.textMuted, marginTop: 2 }}>{settingsForm.companyName} · {fmtDate(today)}</div>
+            </div>
+            {complianceOn && view !== "settings" && (
+              <div style={{ display: "flex", alignItems: "center", gap: 6, padding: "4px 12px", borderRadius: 20, background: COLORS.accentBg, border: `1px solid ${COLORS.accent}30`, fontSize: 11, fontWeight: 600, color: COLORS.accent }}>
+                🛡️ Compliance Module Active
+              </div>
+            )}
+          </div>
+
+          {view === "dashboard" && renderDashboard()}
+          {view === "loans" && renderLoans()}
+          {view === "borrowers" && renderBorrowers()}
+          {view === "loanDetail" && renderLoanDetail()}
+          {view === "newLoan" && renderNewLoan()}
+          {view === "complianceMatrix" && renderComplianceMatrix()}
+          {view === "afrRates" && renderAFRRates()}
+          {view === "settings" && renderSettings()}
+          {view === "yearEndPackage" && renderYearEndPackage()}
+        </div>
+      </div>
+
+      {/* PAYMENT MODAL */}
+      {paymentModal && (
+        <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.4)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 999 }}
+          onMouseDown={e => { if (e.target === e.currentTarget) setPaymentModal(null); }}>
+          <div style={{ background: COLORS.white, borderRadius: 16, padding: 32, width: 420, boxShadow: "0 20px 60px rgba(0,0,0,0.2)" }}>
+            <h3 style={{ margin: "0 0 20px 0", fontSize: 18, fontWeight: 700 }}>{paymentModal.isEdit ? "Edit Payment" : "Record Payment"}</h3>
+            <div style={{ marginBottom: 16 }}>
+              <label style={{ fontSize: 12, fontWeight: 600, color: COLORS.textMuted, display: "block", marginBottom: 4 }}>Payment Amount ($)</label>
+              <input type="text" inputMode="decimal" style={{ width: "100%", padding: "12px 16px", borderRadius: 8, border: `1px solid ${COLORS.border}`, fontSize: 18, fontWeight: 600, boxSizing: "border-box" }}
+                value={paymentModal.amount ? Number(paymentModal.amount).toLocaleString("en-US", { minimumFractionDigits: paymentModal.amount.includes(".") ? (paymentModal.amount.split(".")[1] || "").length : 0, maximumFractionDigits: 2 }) : ""} 
+                onChange={e => { const v = e.target.value.replace(/,/g, ""); if (v === "" || /^\d*\.?\d{0,2}$/.test(v)) setPaymentModal({ ...paymentModal, amount: v }); }} />
+            </div>
+            <div style={{ padding: 16, borderRadius: 8, background: COLORS.borderLight, marginBottom: 20, fontSize: 13 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 8 }}>
+                <span style={{ color: COLORS.textMuted }}>Due Date</span><span style={{ fontWeight: 600 }}>{fmtDate(paymentModal.dueDate)}</span>
+              </div>
+              <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 8 }}>
+                <span style={{ color: COLORS.textMuted }}>Interest Portion</span><span style={{ fontWeight: 600 }}>{fmt(paymentModal.interest)}</span>
+              </div>
+              <div style={{ display: "flex", justifyContent: "space-between" }}>
+                <span style={{ color: COLORS.textMuted }}>Principal Portion</span><span style={{ fontWeight: 600 }}>{fmt(Math.max(0, parseFloat(paymentModal.amount || 0) - paymentModal.interest))}</span>
+              </div>
+              {parseFloat(paymentModal.amount || 0) === 0 && (
+                <div style={{ marginTop: 10, padding: 8, borderRadius: 6, background: COLORS.redBg, color: COLORS.red, fontSize: 12, fontWeight: 600 }}>
+                  $0 will record as a missed payment
+                </div>
+              )}
+            </div>
+            <div style={{ display: "flex", gap: 12 }}>
+              <Btn variant="primary" size="lg" style={{ flex: 1 }} onClick={() => recordPayment(paymentModal.loanId, paymentModal.period, parseFloat(paymentModal.amount || 0))}>
+                {parseFloat(paymentModal.amount || 0) === 0 ? "Record Missed" : paymentModal.isEdit ? "Update Payment" : "Apply Payment"}
+              </Btn>
+              <Btn variant="secondary" size="lg" onClick={() => setPaymentModal(null)}>Cancel</Btn>
+            </div>
+            {paymentModal.isEdit && (
+              <div style={{ marginTop: 12, textAlign: "center" }}>
+                <Btn variant="danger" size="sm" onClick={() => deletePayment(paymentModal.loanId, paymentModal.period)}>Delete This Payment</Btn>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+
+const root = ReactDOM.createRoot(document.getElementById("root"));
+root.render(<App />);
+  </script>
+</body>
+</html>
